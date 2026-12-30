@@ -1,566 +1,1114 @@
-import { useEffect, useMemo, useState } from 'react';
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+  type WheelEvent
+} from 'react';
 import { browser } from 'wxt/browser';
 import type { Browser } from 'wxt/browser';
-import type { BookmarkItem, ThemeName } from '../../types';
-import { flattenBookmarkTreeForSearch, getBookmarkTree, searchBookmarkItems } from '../../utils/bookmarks';
-import type { EnrichJobState } from '../../utils/enrichJob';
-import { getEnrichmentMode, type EnrichmentMode } from '../../utils/enrichmentMode';
-import { getEnrichStatusText } from '../../utils/enrichStatus';
-import { ensureServicePermissionsDuringUserGesture } from '../../utils/servicePermissions';
-import { getSettings } from '../../utils/storage';
+import { buildHighlightPattern } from '../../components/HighlightedText';
+import { Icons } from '../../components/Icons';
+import type {
+  BackgroundRequest,
+  SearchableBookmarkItem,
+  Settings,
+  SyncStatusRecord,
+  UndoSnapshotMeta
+} from '../../types';
+import {
+  buildBackupPayload,
+  triggerHtmlFileDownload,
+  triggerJsonFileDownload
+} from '../../utils/backup';
+import {
+  flattenBookmarkTree,
+  flattenBookmarkTreeForSearch,
+  getBookmarkTree,
+  getFolderFacets,
+  getRecentBookmarks,
+  isSafeNavigationUrl,
+  searchBookmarkItems
+} from '../../utils/bookmarks';
+import { getGistHtmlUrl, isAuthFailureCode } from '../../utils/gist';
+import { prewarmDefaultFaviconSignature } from '../../utils/favicon';
+import { formatCountdown, formatRelativeTime, getSyncErrorMessage, resolveLocale } from '../../utils/i18n';
+import { sendBackgroundMessage } from '../../utils/messaging';
+import {
+  DEFAULT_SETTINGS,
+  getPopupBootstrapState,
+  getSettings,
+  SYNC_STATUS_KEY,
+  UNDO_SNAPSHOT_META_KEY
+} from '../../utils/storage';
+import { applyThemeToDocument } from '../../utils/themes';
+import { BookmarkList } from './components/BookmarkList';
+import { StatusBanners } from './components/StatusBanners';
+import { POPUP_COPY } from './copy';
+import '../../styles/tokens.css';
 import './style.css';
 
-const Icons = {
-  Refresh: () => (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
-  ),
-  Upload: () => (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-  ),
-  Download: () => (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-  ),
-  Enrich: () => (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/><path d="M5 3v4"/><path d="M9 3v4"/><path d="M3 5h4"/><path d="M3 9h4"/></svg>
-  ),
-  Trash: () => (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-  ),
-  Settings: () => (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.1a2 2 0 0 1-1-1.74v-.47a2 2 0 0 1 1-1.74l.15-.1a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
-  ),
-  Search: () => (
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-  ),
-  External: () => (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
-  ),
-  Help: () => (
-    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-  )
-};
+type PendingAction = 'sync' | 'refresh' | 'upload' | 'download' | 'merge' | 'undo' | null;
+type PopupActionRequest = Extract<
+  BackgroundRequest,
+  { action: 'sync' | 'upload' | 'download' | 'merge' | 'refresh' | 'undo' }
+>;
 
-const locales = {
-  en: {
-    subtitle: 'Ordinary Advanced Bookmarks',
-    bookmarkManager: 'Bookmark Manager',
-    local: 'Local',
-    remote: 'Remote',
-    localTotal: 'Saved Total',
-    remoteStorage: 'Remote Store',
-    localTag: 'LOCAL',
-    remoteTag: 'REMOTE',
-    savedBookmarks: 'Saved bookmarks',
-    syncedBookmarks: 'Synced bookmarks',
-    saved: 'Saved',
-    synced: 'Synced',
-    uploadSlash: 'Upload / UPLOAD',
-    downloadSlash: 'Download / DOWNLOAD',
-    uploadToRemote: 'Upload to remote',
-    downloadFromRemote: 'Download from remote',
-    terminalTitle: 're-mark - bash - 80x24',
-    terminalSync: 'sync',
-    terminalConfig: 'cfg',
-    terminalLocalComment: 'bookmarks',
-    terminalRemoteComment: 'synced',
-    terminalStatus: 'status',
-    terminalInSync: 'in sync',
-    terminalUpload: 'upload',
-    terminalDownload: 'download',
-    terminalEnrich: 'enrich',
-    terminalCleanTitles: 'clean titles',
-    terminalClearPath: './local/bookmarks',
-    minimalKicker: 'BOOKMARK ARCHIVE',
-    minimalLocal: 'Local bookmarks',
-    minimalRemote: 'Remote sync',
-    minimalVolume: 'Volume I',
-    remoteTip: 'Remote count updates only after Refresh, Upload, Download, or Auto-sync completes.',
-    refresh: 'Refresh',
-    upload: 'Upload',
-    download: 'Download',
-    enrich: 'Enrich Bookmarks',
-    cleanTitles: 'Clean Titles',
-    smartEnrich: 'Smart Enrich',
-    stopProcessing: 'Stop Processing',
-    clear: 'Clear Local Bookmarks',
-    settings: 'Settings',
-    confirmOverwrite: 'Remote was updated since your last sync. Overwrite remote with your local bookmarks?',
-    confirmClear: 'Clear all local bookmarks?',
-    processing: 'Processing...',
-    searchPlaceholder: 'Search local bookmarks',
-    searching: 'Searching...',
-    noSearchResults: 'No matching bookmarks',
-    searchFailed: 'Failed to search bookmarks',
-    enrichRunning: (processed: number, remaining: number) => `Processing ${processed} done, ${remaining} left`,
-    enrichPaused: (remaining: number) => `Processing paused, ${remaining} left`,
-    enrichCompleted: (processed: number) => `Processing complete, ${processed} done`,
-    enrichFailed: 'Action failed'
-  },
-  zh: {
-    subtitle: '普通的高级书签',
-    bookmarkManager: '书签管理器',
-    local: '本地',
-    remote: '远端',
-    localTotal: '书签总数',
-    remoteStorage: '远端存储',
-    localTag: 'LOCAL',
-    remoteTag: 'REMOTE',
-    savedBookmarks: '已保存书签',
-    syncedBookmarks: '已同步书签',
-    saved: '已保存',
-    synced: '已同步',
-    uploadSlash: '上传 / UPLOAD',
-    downloadSlash: '下载 / DOWNLOAD',
-    uploadToRemote: '上传至远端',
-    downloadFromRemote: '从远端下载',
-    terminalTitle: 're-mark - bash - 80x24',
-    terminalSync: 'sync',
-    terminalConfig: 'cfg',
-    terminalLocalComment: 'bookmarks',
-    terminalRemoteComment: 'synced',
-    terminalStatus: 'status',
-    terminalInSync: 'in sync',
-    terminalUpload: '上传',
-    terminalDownload: '下载',
-    terminalEnrich: '富化',
-    terminalCleanTitles: '清理标题',
-    terminalClearPath: './local/bookmarks',
-    minimalKicker: '書　籤　管　理',
-    minimalLocal: '本地书签',
-    minimalRemote: '远端同步',
-    minimalVolume: '卷之一',
-    remoteTip: '远端数量仅在刷新、上传、下载或自动同步完成后更新。',
-    refresh: '刷新',
-    upload: '上传',
-    download: '下载',
-    enrich: '智能富化',
-    cleanTitles: '清理标题',
-    smartEnrich: '智能富化',
-    stopProcessing: '停止处理',
-    clear: '清空本地书签',
-    settings: '设置',
-    confirmOverwrite: '检测到远端在你上次同步后已更新，是否仍要强制上传覆盖远端？',
-    confirmClear: '确定清空本地所有书签？',
-    processing: '处理中...',
-    searchPlaceholder: '搜索本地书签',
-    searching: '搜索中...',
-    noSearchResults: '没有匹配的书签',
-    searchFailed: '搜索书签失败',
-    enrichRunning: (processed: number, remaining: number) => `处理中：已处理 ${processed}，剩余 ${remaining}`,
-    enrichPaused: (remaining: number) => `处理已暂停，剩余 ${remaining}`,
-    enrichCompleted: (processed: number) => `处理完成，已处理 ${processed}`,
-    enrichFailed: '处理失败'
-  }
-};
+interface ToastState {
+  tone: 'success' | 'info' | 'error';
+  message: string;
+}
+
+const INITIAL_RESULT_LIMIT = 30;
+const LOAD_MORE_STEP = 60;
+const TOAST_DURATION_MS = 2800;
+const COPIED_FEEDBACK_MS = 1400;
+const BOOKMARK_REINDEX_DEBOUNCE_MS = 350;
+const POPUP_REFRESH_DELAY_MS = 150;
+const TIME_TICK_INTERVAL_MS = 30_000;
+const BOOKMARK_LISTBOX_ID = 'remark-bookmark-listbox';
 
 export default function App() {
-  const locale = useMemo(() => navigator.language?.toLowerCase().startsWith('zh') ? 'zh' : 'en', []);
-  const t = locales[locale] ?? locales.en;
+  const [hydrated, setHydrated] = useState(false);
+  const [indexLoaded, setIndexLoaded] = useState(false);
+  const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [counts, setCounts] = useState({ local: 0, remote: 0 });
-  const [loading, setLoading] = useState(false);
-  const [enrichmentMode, setEnrichmentMode] = useState<EnrichmentMode>('hidden');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<BookmarkItem[]>([]);
-  const [searchLoading, setSearchLoading] = useState(false);
-  const [searchError, setSearchError] = useState('');
-  const [enrichJob, setEnrichJob] = useState<EnrichJobState | null>(null);
-  const [theme, setTheme] = useState<ThemeName>('brutalist');
+  const [syncStatus, setSyncStatus] = useState<SyncStatusRecord>({ state: 'idle' });
+  const [undoMeta, setUndoMeta] = useState<UndoSnapshotMeta | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingAction>(null);
+  const [exporting, setExporting] = useState(false);
+  const [showDownloadConfirm, setShowDownloadConfirm] = useState(false);
+  const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const [copiedBookmarkId, setCopiedBookmarkId] = useState<string | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
-  useEffect(() => {
-    loadCounts();
-    loadSettings();
-    loadEnrichJob();
+  const [searchIndex, setSearchIndex] = useState<SearchableBookmarkItem[]>([]);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedFolder, setSelectedFolder] = useState<string>('');
+  const [resultLimit, setResultLimit] = useState(INITIAL_RESULT_LIMIT);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [keyboardNavActive, setKeyboardNavActive] = useState(false);
+  const [folderStripOverflow, setFolderStripOverflow] = useState({ left: false, right: false });
+  const [listHasBottomFade, setListHasBottomFade] = useState(false);
+
+  const deferredQuery = useDeferredValue(searchQuery);
+  const locale = useMemo(() => resolveLocale(settings.language), [settings.language]);
+  const t = POPUP_COPY[locale];
+
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const resultListRef = useRef<HTMLDivElement>(null);
+  const folderStripRef = useRef<HTMLDivElement>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const reindexTimerRef = useRef<number | null>(null);
+  const refreshDelayTimerRef = useRef<number | null>(null);
+  const liveLocalCountLoadedRef = useRef(false);
+  const mountedRef = useRef(true);
+  const indexRequestSeqRef = useRef(0);
+  const settingsRequestSeqRef = useRef(0);
+  const selectionSourceRef = useRef<'keyboard' | 'pointer'>('keyboard');
+
+  const isConfigured = Boolean(settings.githubToken);
+  const isBusy = pendingAction !== null || syncStatus.state === 'syncing';
+
+  const highlightPattern = useMemo(() => buildHighlightPattern(deferredQuery), [deferredQuery]);
+
+  const folderFacets = useMemo(() => getFolderFacets(searchIndex, 7), [searchIndex]);
+
+  const allRecentBookmarks = useMemo(
+    () => getRecentBookmarks(searchIndex, searchIndex.length),
+    [searchIndex]
+  );
+
+  const recentBookmarks = useMemo(
+    () => allRecentBookmarks.slice(0, resultLimit),
+    [allRecentBookmarks, resultLimit]
+  );
+
+  const isFiltering = deferredQuery.trim().length > 0 || Boolean(selectedFolder);
+
+  const fullSearchResult = useMemo(
+    () =>
+      isFiltering
+        ? searchBookmarkItems(
+            searchIndex,
+            deferredQuery,
+            Number.MAX_SAFE_INTEGER,
+            selectedFolder || undefined
+          )
+        : { matches: [] as SearchableBookmarkItem[], total: 0 },
+    [isFiltering, searchIndex, deferredQuery, selectedFolder]
+  );
+
+  const searchResult = useMemo(
+    () => ({
+      matches: fullSearchResult.matches.slice(0, resultLimit),
+      total: fullSearchResult.total
+    }),
+    [fullSearchResult, resultLimit]
+  );
+
+  const visibleItems = isFiltering ? searchResult.matches : recentBookmarks;
+  const remainingCount = isFiltering
+    ? Math.max(0, searchResult.total - searchResult.matches.length)
+    : Math.max(0, allRecentBookmarks.length - recentBookmarks.length);
+  const safeActiveIndex = visibleItems.length > 0 ? Math.min(activeIndex, visibleItems.length - 1) : -1;
+
+  const pushToast = useCallback((tone: ToastState['tone'], message: string) => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    setToast({ tone, message });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, TOAST_DURATION_MS);
   }, []);
 
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
+  const loadSearchIndex = useCallback(async () => {
+    if (reindexTimerRef.current) {
+      window.clearTimeout(reindexTimerRef.current);
+      reindexTimerRef.current = null;
+    }
+    const seq = ++indexRequestSeqRef.current;
+    try {
+      const tree = await getBookmarkTree();
+      if (!mountedRef.current || seq !== indexRequestSeqRef.current) return;
+      const flattened = flattenBookmarkTreeForSearch(tree);
+      liveLocalCountLoadedRef.current = true;
+      setSearchIndex(flattened);
+      setCounts(prev => ({ ...prev, local: flattened.length }));
+    } catch {
+    } finally {
+      if (mountedRef.current && seq === indexRequestSeqRef.current) {
+        setIndexLoaded(true);
+      }
+    }
+  }, []);
+
+  const scheduleReindex = useCallback(() => {
+    if (reindexTimerRef.current) window.clearTimeout(reindexTimerRef.current);
+    reindexTimerRef.current = window.setTimeout(() => {
+      reindexTimerRef.current = null;
+      loadSearchIndex();
+    }, BOOKMARK_REINDEX_DEBOUNCE_MS);
+  }, [loadSearchIndex]);
 
   useEffect(() => {
-    const listener = (changes: Record<string, Browser.storage.StorageChange>, areaName: string) => {
+    let active = true;
+
+    async function hydrate() {
+      try {
+        const bootstrap = await getPopupBootstrapState();
+        if (!active) return;
+
+        setSettings(bootstrap.settings);
+        setSyncStatus(bootstrap.syncStatus);
+        setUndoMeta(bootstrap.undoMeta);
+        setCounts(prev => ({
+          local: liveLocalCountLoadedRef.current ? prev.local : bootstrap.counts.local,
+          remote: bootstrap.counts.remote
+        }));
+        applyThemeToDocument(bootstrap.settings.theme);
+
+        if (bootstrap.settings.githubToken && bootstrap.settings.gistId) {
+          refreshDelayTimerRef.current = window.setTimeout(() => {
+            refreshDelayTimerRef.current = null;
+            sendBackgroundMessage({ action: 'refresh', source: 'popup' }).catch(() => {});
+          }, POPUP_REFRESH_DELAY_MS);
+        }
+      } catch {
+      } finally {
+        if (active) setHydrated(true);
+      }
+    }
+
+    mountedRef.current = true;
+    hydrate();
+    loadSearchIndex();
+    prewarmDefaultFaviconSignature();
+    searchInputRef.current?.focus();
+
+    const interval = window.setInterval(() => setNowTick(Date.now()), TIME_TICK_INTERVAL_MS);
+
+    return () => {
+      active = false;
+      mountedRef.current = false;
+      window.clearInterval(interval);
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+      if (reindexTimerRef.current) window.clearTimeout(reindexTimerRef.current);
+      if (refreshDelayTimerRef.current) window.clearTimeout(refreshDelayTimerRef.current);
+    };
+  }, [loadSearchIndex]);
+
+  useEffect(() => {
+    document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
+  }, [locale]);
+
+  useEffect(() => {
+    applyThemeToDocument(settings.theme);
+    if (settings.theme !== 'system') return undefined;
+
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const onThemeChange = () => applyThemeToDocument('system');
+    media.addEventListener('change', onThemeChange);
+    return () => media.removeEventListener('change', onThemeChange);
+  }, [settings.theme]);
+
+  useEffect(() => {
+    const onStorageChange = (changes: Record<string, Browser.storage.StorageChange>, areaName: string) => {
       if (areaName !== 'local') return;
-      if (changes.enrichJob) setEnrichJob((changes.enrichJob.newValue as EnrichJobState | undefined) ?? null);
-      if (changes.theme?.newValue) setTheme(changes.theme.newValue as ThemeName);
+
+      const nextLocalCount = changes.localCount?.newValue;
+      if (typeof nextLocalCount === 'number') {
+        setCounts(prev => ({ ...prev, local: nextLocalCount }));
+      }
+      if (changes.remoteCount) {
+        const nextRemoteCount = changes.remoteCount.newValue;
+        setCounts(prev => ({
+          ...prev,
+          remote: typeof nextRemoteCount === 'number' ? nextRemoteCount : 0
+        }));
+      }
+      if (changes[SYNC_STATUS_KEY]) {
+        const nextStatus = changes[SYNC_STATUS_KEY].newValue as SyncStatusRecord | undefined;
+        setSyncStatus(nextStatus ?? { state: 'idle' });
+      }
+      if (changes[UNDO_SNAPSHOT_META_KEY]) {
+        const nextMeta = changes[UNDO_SNAPSHOT_META_KEY].newValue as UndoSnapshotMeta | undefined;
+        setUndoMeta(nextMeta ?? null);
+      }
+      if (
+        changes.githubToken ||
+        changes.gistId ||
+        changes.autoSync ||
+        changes.syncDelay ||
+        changes.autoPull ||
+        changes.remoteCheckInterval ||
+        changes.theme ||
+        changes.language
+      ) {
+        const seq = ++settingsRequestSeqRef.current;
+        getSettings()
+          .then(next => {
+            if (!mountedRef.current || seq !== settingsRequestSeqRef.current) return;
+            setSettings(next);
+            applyThemeToDocument(next.theme);
+          })
+          .catch(() => {});
+      }
     };
 
-    browser.storage.onChanged.addListener(listener);
-    return () => browser.storage.onChanged.removeListener(listener);
+    browser.storage.onChanged.addListener(onStorageChange);
+    browser.bookmarks.onCreated.addListener(scheduleReindex);
+    browser.bookmarks.onRemoved.addListener(scheduleReindex);
+    browser.bookmarks.onChanged.addListener(scheduleReindex);
+    browser.bookmarks.onMoved.addListener(scheduleReindex);
+    browser.bookmarks.onChildrenReordered?.addListener(scheduleReindex);
+
+    return () => {
+      browser.storage.onChanged.removeListener(onStorageChange);
+      browser.bookmarks.onCreated.removeListener(scheduleReindex);
+      browser.bookmarks.onRemoved.removeListener(scheduleReindex);
+      browser.bookmarks.onChanged.removeListener(scheduleReindex);
+      browser.bookmarks.onMoved.removeListener(scheduleReindex);
+      browser.bookmarks.onChildrenReordered?.removeListener(scheduleReindex);
+    };
+  }, [scheduleReindex]);
+
+  useEffect(() => {
+    if (!showMoreMenu) return undefined;
+    const onPointerDown = (event: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
+        setShowMoreMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [showMoreMenu]);
+
+  useEffect(() => {
+    selectionSourceRef.current = 'keyboard';
+    setActiveIndex(0);
+    setKeyboardNavActive(false);
+    setResultLimit(INITIAL_RESULT_LIMIT);
+  }, [deferredQuery, selectedFolder]);
+
+  useEffect(() => {
+    if (!indexLoaded || !selectedFolder) return;
+    if (!searchIndex.some(item => item.folderPath === selectedFolder)) {
+      setSelectedFolder('');
+    }
+  }, [indexLoaded, searchIndex, selectedFolder]);
+
+  useEffect(() => {
+    if (visibleItems.length > 0 && activeIndex >= visibleItems.length) {
+      setActiveIndex(visibleItems.length - 1);
+    }
+  }, [activeIndex, visibleItems.length]);
+
+  useEffect(() => {
+    const strip = folderStripRef.current;
+    if (!strip) {
+      setFolderStripOverflow({ left: false, right: false });
+      return;
+    }
+    const updateOverflow = () => {
+      const left = strip.scrollLeft > 4;
+      const right = strip.scrollWidth - strip.clientWidth - strip.scrollLeft > 4;
+      setFolderStripOverflow(prev =>
+        prev.left === left && prev.right === right ? prev : { left, right }
+      );
+    };
+    updateOverflow();
+    strip.addEventListener('scroll', updateOverflow, { passive: true });
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateOverflow) : null;
+    observer?.observe(strip);
+    return () => {
+      strip.removeEventListener('scroll', updateOverflow);
+      observer?.disconnect();
+    };
+  }, [folderFacets, locale]);
+
+  useEffect(() => {
+    const listEl = resultListRef.current;
+    if (!listEl) {
+      setListHasBottomFade(false);
+      return;
+    }
+    const updateBottomFade = () => {
+      const next = listEl.scrollHeight - listEl.clientHeight - listEl.scrollTop > 6;
+      setListHasBottomFade(prev => (prev === next ? prev : next));
+    };
+    updateBottomFade();
+    listEl.addEventListener('scroll', updateBottomFade, { passive: true });
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateBottomFade) : null;
+    observer?.observe(listEl);
+    return () => {
+      listEl.removeEventListener('scroll', updateBottomFade);
+      observer?.disconnect();
+    };
+  }, [visibleItems.length, remainingCount, isConfigured, syncStatus.state, showDownloadConfirm, indexLoaded]);
+
+  useEffect(() => {
+    if (safeActiveIndex < 0 || selectionSourceRef.current !== 'keyboard') return;
+    const activeNode = resultListRef.current?.querySelector<HTMLElement>(
+      `[data-result-index="${safeActiveIndex}"]`
+    );
+    activeNode?.scrollIntoView({ block: 'nearest' });
+  }, [safeActiveIndex]);
+
+  const sendAction = useCallback(
+    async (request: PopupActionRequest) => {
+      if (isBusy) return;
+      if (refreshDelayTimerRef.current) {
+        window.clearTimeout(refreshDelayTimerRef.current);
+        refreshDelayTimerRef.current = null;
+      }
+      const { action } = request;
+      setPendingAction(action);
+      setShowDownloadConfirm(false);
+      setShowMoreMenu(false);
+
+      try {
+        const response = await sendBackgroundMessage(request);
+
+        if (!response) return;
+
+        if (!response.success) {
+          if (response.code !== 'REMOTE_CONFLICT' && response.code !== 'SHRINKAGE_GUARD') {
+            pushToast('error', response.error || getSyncErrorMessage(response.code, locale));
+          }
+          return;
+        }
+
+        const mode = response.data?.mode;
+
+        if (action === 'sync') {
+          if (mode === 'noop') {
+            pushToast('info', t.toastNoChanges);
+          } else if (mode === 'pulled') {
+            await loadSearchIndex();
+            pushToast('success', t.toastDownloaded(Number(response.data?.count ?? 0)));
+          } else if (mode === 'uploaded') {
+            pushToast('success', t.toastUploaded(Number(response.data?.count ?? counts.local)));
+          }
+        } else if (action === 'upload') {
+          if (response.data?.skipped) {
+            pushToast('info', t.toastNoChanges);
+          } else {
+            pushToast('success', t.toastUploaded(Number(response.data?.count ?? counts.local)));
+          }
+        } else if (action === 'download') {
+          await loadSearchIndex();
+          pushToast('success', t.toastDownloaded(Number(response.data?.count ?? 0)));
+        } else if (action === 'merge') {
+          await loadSearchIndex();
+          pushToast(
+            'success',
+            t.toastMerged(
+              Number(response.data?.count ?? 0),
+              Number(response.data?.addedFromRemote ?? 0),
+              Number(response.data?.removedByRemote ?? 0)
+            )
+          );
+        } else if (action === 'undo') {
+          await loadSearchIndex();
+          pushToast('success', t.toastUndone(Number(response.data?.count ?? 0)));
+        } else if (action === 'refresh') {
+          if (mode === 'pulled') {
+            await loadSearchIndex();
+            pushToast('success', t.toastDownloaded(Number(response.data?.count ?? 0)));
+          } else if (!response.data?.hasConflict && !response.data?.remoteAhead) {
+            pushToast('info', t.toastRefreshed);
+          }
+        }
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : getSyncErrorMessage('UNKNOWN', locale));
+      } finally {
+        setPendingAction(null);
+      }
+    },
+    [counts.local, isBusy, loadSearchIndex, locale, pushToast, t]
+  );
+
+  const handleExport = useCallback(
+    async (format: 'json' | 'html') => {
+      if (exporting) return;
+      setExporting(true);
+      setShowMoreMenu(false);
+      try {
+        const tree = await getBookmarkTree();
+        const items = flattenBookmarkTree(tree);
+        const total = items.filter(item => Boolean(item.url)).length;
+        if (format === 'json') {
+          triggerJsonFileDownload(buildBackupPayload(items));
+        } else {
+          triggerHtmlFileDownload(items);
+        }
+        pushToast('success', t.toastBackupExported(total, format.toUpperCase()));
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Export failed');
+      } finally {
+        setExporting(false);
+      }
+    },
+    [exporting, pushToast, t]
+  );
+
+  const handleOpenBookmark = useCallback(
+    async (item: SearchableBookmarkItem, openInBackground: boolean) => {
+      if (!isSafeNavigationUrl(item.url)) {
+        pushToast('error', getSyncErrorMessage('INVALID_DATA', locale));
+        return;
+      }
+      try {
+        await browser.tabs.create({ url: item.url, active: !openInBackground });
+        if (!openInBackground) {
+          window.close();
+        }
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : getSyncErrorMessage('UNKNOWN', locale));
+      }
+    },
+    [locale, pushToast]
+  );
+
+  const handlePointerActivate = useCallback((index: number) => {
+    selectionSourceRef.current = 'pointer';
+    setKeyboardNavActive(false);
+    setActiveIndex(index);
+  }, []);
+
+  const handleCopyUrl = useCallback(
+    async (id: string, url: string) => {
+      try {
+        await navigator.clipboard.writeText(url);
+        if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+        setCopiedBookmarkId(id);
+        copiedTimerRef.current = window.setTimeout(() => {
+          setCopiedBookmarkId(null);
+          copiedTimerRef.current = null;
+        }, COPIED_FEEDBACK_MS);
+        pushToast('info', t.toastUrlCopied);
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : getSyncErrorMessage('UNKNOWN', locale));
+      }
+    },
+    [locale, pushToast, t.toastUrlCopied]
+  );
+
+  const handleLoadMore = useCallback(() => {
+    setResultLimit(prev => prev + LOAD_MORE_STEP);
+  }, []);
+
+  const handleSelectFolder = useCallback((folderPath: string) => {
+    setSelectedFolder(folderPath);
+    searchInputRef.current?.focus();
+  }, []);
+
+  const handleFolderStripWheel = useCallback((event: WheelEvent<HTMLDivElement>) => {
+    const el = event.currentTarget;
+    if (el.scrollWidth <= el.clientWidth) return;
+    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+      el.scrollLeft += event.deltaY;
+    }
+  }, []);
+
+  const handleOpenSettings = useCallback(() => {
+    browser.runtime.openOptionsPage();
+  }, []);
+
+  const handleCancelDownloadConfirm = useCallback(() => {
+    setShowDownloadConfirm(false);
   }, []);
 
   useEffect(() => {
-    const query = searchQuery.trim();
-    if (!query) {
-      setSearchResults([]);
-      setSearchLoading(false);
-      setSearchError('');
+    if (!showMoreMenu) return;
+    const firstEnabled = moreMenuRef.current?.querySelector<HTMLButtonElement>(
+      '.popover-item:not(:disabled)'
+    );
+    firstEnabled?.focus();
+  }, [showMoreMenu]);
+
+  const handleGlobalKeyDown = useEffectEvent((event: globalThis.KeyboardEvent) => {
+    if (event.isComposing || event.keyCode === 229) return;
+
+    if (event.key === 'Escape') {
+      if (showMoreMenu) {
+        event.preventDefault();
+        setShowMoreMenu(false);
+        moreBtnRef.current?.focus();
+        return;
+      }
+      if (showDownloadConfirm) {
+        event.preventDefault();
+        setShowDownloadConfirm(false);
+        return;
+      }
+      if (searchQuery) {
+        event.preventDefault();
+        setSearchQuery('');
+        searchInputRef.current?.focus();
+        return;
+      }
+      if (selectedFolder) {
+        event.preventDefault();
+        setSelectedFolder('');
+        searchInputRef.current?.focus();
+      }
       return;
     }
 
-    let isActive = true;
-    setSearchLoading(true);
-    setSearchError('');
-
-    const timeoutId = window.setTimeout(async () => {
-      try {
-        const tree = await getBookmarkTree();
-        const items = flattenBookmarkTreeForSearch(tree);
-        if (!isActive) return;
-        setSearchResults(searchBookmarkItems(items, query));
-      } catch {
-        if (!isActive) return;
-        setSearchResults([]);
-        setSearchError(t.searchFailed);
-      } finally {
-        if (isActive) setSearchLoading(false);
+    if (showMoreMenu) {
+      if (
+        event.key === 'ArrowDown' ||
+        event.key === 'ArrowUp' ||
+        event.key === 'Home' ||
+        event.key === 'End'
+      ) {
+        const items = Array.from(
+          moreMenuRef.current?.querySelectorAll<HTMLButtonElement>('.popover-item:not(:disabled)') ?? []
+        );
+        if (items.length === 0) return;
+        event.preventDefault();
+        const activeEl = document.activeElement as HTMLButtonElement | null;
+        const currentIdx = activeEl ? items.indexOf(activeEl) : -1;
+        let nextIdx = 0;
+        if (event.key === 'ArrowDown') {
+          nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
+        } else if (event.key === 'ArrowUp') {
+          nextIdx = currentIdx <= 0 ? items.length - 1 : currentIdx - 1;
+        } else if (event.key === 'End') {
+          nextIdx = items.length - 1;
+        }
+        items[nextIdx]?.focus();
       }
-    }, 250);
-
-    return () => {
-      isActive = false;
-      window.clearTimeout(timeoutId);
-    };
-  }, [searchQuery, t.searchFailed]);
-
-  async function loadCounts() {
-    const data = await browser.storage.local.get<{ localCount?: number; remoteCount?: number }>(['localCount', 'remoteCount']);
-    setCounts({ local: data.localCount || 0, remote: data.remoteCount || 0 });
-  }
-
-  async function loadSettings() {
-    const settings = await getSettings();
-    setEnrichmentMode(getEnrichmentMode(settings));
-    setTheme(settings.theme);
-  }
-
-  async function loadEnrichJob() {
-    const data = await browser.storage.local.get(['enrichJob']);
-    setEnrichJob((data.enrichJob as EnrichJobState | undefined) ?? null);
-  }
-
-  async function runAction(action: string, payload?: Record<string, unknown>) {
-    return await browser.runtime.sendMessage({ action, ...(payload ?? {}) });
-  }
-
-  async function handleAction(action: string, payload?: Record<string, unknown>) {
-    if (loading) return;
-    setLoading(true);
-    try {
-      if (action === 'enrich') {
-        const settings = await getSettings();
-        const mode = getEnrichmentMode(settings);
-        await ensureServicePermissionsDuringUserGesture(settings, mode);
-      }
-
-      let response = await runAction(action, payload);
-      let skipAlert = false;
-
-      if (!response.success && response.code === 'REMOTE_CONFLICT' && action === 'upload' && !(payload as any)?.force) {
-        const ok = confirm(t.confirmOverwrite);
-        if (ok) response = await runAction('upload', { force: true });
-        else skipAlert = true;
-      }
-
-      if (!response.success && !skipAlert) alert(response.error);
-      if (action === 'enrich' || action === 'stopEnrich') await loadEnrichJob();
-      await loadCounts();
-    } catch (err) {
-      alert(err instanceof Error ? err.message : 'Action failed');
-    } finally {
-      setLoading(false);
+      return;
     }
-  }
 
-  async function openBookmark(item: BookmarkItem) {
-    if (!item.url) return;
-    await browser.tabs.create({ url: item.url });
-  }
+    const target = event.target as HTMLElement | null;
+    const isSearchFocused = target === searchInputRef.current;
 
-  function getSearchUrlLabel(url: string) {
-    try {
-      const parsedUrl = new URL(url);
-      return `${parsedUrl.hostname}${parsedUrl.pathname === '/' ? '' : parsedUrl.pathname}`;
-    } catch {
-      return url;
+    if (
+      (event.metaKey || event.ctrlKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === 'c' &&
+      safeActiveIndex >= 0
+    ) {
+      const hasInputSelection =
+        isSearchFocused &&
+        searchInputRef.current &&
+        searchInputRef.current.selectionStart !== searchInputRef.current.selectionEnd;
+      const hasPageSelection = Boolean(window.getSelection()?.toString());
+      if (!hasInputSelection && !hasPageSelection) {
+        const activeItem = visibleItems[safeActiveIndex];
+        if (activeItem) {
+          event.preventDefault();
+          void handleCopyUrl(activeItem.id, activeItem.url);
+          return;
+        }
+      }
     }
-  }
 
-  const enrichStatusText = getEnrichStatusText(enrichJob, {
-    running: t.enrichRunning,
-    paused: t.enrichPaused,
-    completed: t.enrichCompleted,
-    failed: t.enrichFailed
+    if (event.key === '/' && !isSearchFocused && target?.tagName !== 'INPUT' && target?.tagName !== 'TEXTAREA') {
+      event.preventDefault();
+      searchInputRef.current?.focus();
+      return;
+    }
+
+    if (visibleItems.length === 0) return;
+
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      selectionSourceRef.current = 'keyboard';
+      setKeyboardNavActive(true);
+      setActiveIndex(prev => (prev + 1) % visibleItems.length);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      selectionSourceRef.current = 'keyboard';
+      setKeyboardNavActive(true);
+      setActiveIndex(prev => (prev - 1 + visibleItems.length) % visibleItems.length);
+    } else if (event.key === 'Enter' && isSearchFocused) {
+      event.preventDefault();
+      const selected = safeActiveIndex >= 0 ? visibleItems[safeActiveIndex] : undefined;
+      if (selected) {
+        handleOpenBookmark(selected, event.metaKey || event.ctrlKey);
+      }
+    }
   });
-  const isEnrichRunning = enrichJob?.state === 'running' || enrichJob?.state === 'paused';
-  const version = browser.runtime.getManifest().version;
 
-  function getSearchPlaceholder() {
-    if (theme === 'brutalist') return 'SEARCH BOOKMARKS_';
-    if (theme === 'terminal') return 'search bookmarks...';
-    if (theme === 'minimal') return locale === 'zh' ? '検索・搜寻书签' : 'search archive';
-    if (theme === 'glass') return locale === 'zh' ? '搜索书签' : 'Search bookmarks';
-    return t.searchPlaceholder;
-  }
+  useEffect(() => {
+    document.addEventListener('keydown', handleGlobalKeyDown);
+    return () => document.removeEventListener('keydown', handleGlobalKeyDown);
+  }, []);
 
-  function renderBrandTitle() {
-    if (theme === 'brutalist') return <>Re<span>:</span>Mark</>;
-    if (theme === 'minimal') return <>Re:<span>Mark</span></>;
-    return <>Re<span>:Mark</span></>;
-  }
-
-  function renderHeader() {
-    if (theme === 'terminal') {
-      return (
-        <header className="popup-header">
-          <div className="terminal-header">
-            <div className="terminal-bar">
-              <span className="terminal-dot red"></span>
-              <span className="terminal-dot yellow"></span>
-              <span className="terminal-dot green"></span>
-              <span className="terminal-title">{t.terminalTitle}</span>
-              <div className="header-actions terminal-actions">
-                <button className="icon-btn header-command-btn" onClick={() => handleAction('refresh')} title={t.refresh} disabled={loading}>
-                  {t.terminalSync}
-                </button>
-                <button className="icon-btn header-command-btn" onClick={() => browser.runtime.openOptionsPage()} title={t.settings}>
-                  {t.terminalConfig}
-                </button>
-              </div>
-            </div>
-            <div className="terminal-brand-line">
-              <span className="terminal-prompt">~$</span>
-              <h1>re<span>:</span>mark</h1>
-              <span className="terminal-cursor"></span>
-            </div>
-          </div>
-        </header>
-      );
+  function getStatusPill(): {
+    tone: 'neutral' | 'syncing' | 'info' | 'success' | 'warning' | 'danger';
+    label: string;
+    onClick?: () => void;
+  } {
+    if (!hydrated) return { tone: 'neutral', label: '' };
+    if (!isConfigured) {
+      return { tone: 'neutral', label: t.statusUnconfigured, onClick: handleOpenSettings };
     }
+    if (isBusy) return { tone: 'syncing', label: t.statusSyncing };
+    if (syncStatus.state === 'error') {
+      const authFailure =
+        isAuthFailureCode(syncStatus.errorCode) || syncStatus.errorCode === 'MISSING_TOKEN';
+      const gistMissing =
+        syncStatus.errorCode === 'NOT_FOUND' || syncStatus.errorCode === 'MISSING_GIST';
+      return {
+        tone: 'danger',
+        label: authFailure
+          ? t.statusAuthError
+          : gistMissing
+            ? t.statusGistNotFound
+            : t.statusError,
+        onClick: authFailure || gistMissing ? handleOpenSettings : () => sendAction({ action: 'sync' })
+      };
+    }
+    if (syncStatus.state === 'shrinkage') return { tone: 'danger', label: t.statusShrinkage };
+    if (syncStatus.state === 'conflict') return { tone: 'warning', label: t.statusConflict };
+    if (syncStatus.state === 'remote_ahead') {
+      return {
+        tone: 'info',
+        label: t.statusRemoteAhead,
+        onClick: () => sendAction({ action: 'download' })
+      };
+    }
+    if (syncStatus.state === 'dirty') {
+      return {
+        tone: 'warning',
+        label: t.statusDirty,
+        onClick: () => sendAction({ action: 'sync' })
+      };
+    }
+    if (syncStatus.lastSyncedAt) {
+      return {
+        tone: 'success',
+        label: t.statusSynced(formatRelativeTime(syncStatus.lastSyncedAt, locale, nowTick))
+      };
+    }
+    return { tone: 'neutral', label: t.statusReady };
+  }
 
-    return (
+  const statusPill = getStatusPill();
+  const scheduledCountdown = formatCountdown(syncStatus.autoSyncScheduledAt, locale, nowTick);
+
+  const primaryActionLabel = !isConfigured
+    ? t.setupSyncCta
+    : isBusy
+      ? t.syncingLabel
+      : syncStatus.state === 'shrinkage'
+        ? t.statusShrinkage
+        : syncStatus.state === 'conflict'
+          ? t.syncResolve
+          : syncStatus.state === 'remote_ahead'
+            ? t.syncPullRemote
+            : syncStatus.state === 'dirty'
+              ? t.syncPushChanges
+              : t.syncNow;
+
+  const listHeading = deferredQuery.trim()
+    ? searchResult.total > 0
+      ? t.searchMatched(searchResult.matches.length, searchResult.total)
+      : t.searchEmpty
+    : selectedFolder
+      ? t.folderHeading(
+          folderFacets.find(f => f.path === selectedFolder)?.label ?? selectedFolder,
+          searchResult.matches.length,
+          searchResult.total
+        )
+      : t.recentHeading(recentBookmarks.length, allRecentBookmarks.length);
+
+  const folderStripOverflowClass =
+    folderStripOverflow.left && folderStripOverflow.right
+      ? 'has-overflow-both'
+      : folderStripOverflow.right
+        ? 'has-overflow-right'
+        : folderStripOverflow.left
+          ? 'has-overflow-left'
+          : '';
+
+  const emptyText = isFiltering ? t.searchEmpty : t.emptyLibrary;
+
+  return (
+    <div className="popup-shell">
       <header className="popup-header">
-        <div className="logo-area">
-          {(theme === 'editorial' || theme === 'glass') && <img src="/icon/48.png" className="logo-image" alt="Re:Mark" />}
-          <div className="brand-copy">
-            <h1>{renderBrandTitle()}</h1>
-            <p>{theme === 'brutalist' ? t.bookmarkManager : theme === 'minimal' ? t.minimalKicker : t.subtitle}</p>
-          </div>
+        <div className="brand-group">
+          <img src="/icon/32.png" alt="Re:Mark" className="brand-icon" />
+          <h1>Re:Mark</h1>
+          {hydrated &&
+            (statusPill.onClick ? (
+              <button
+                type="button"
+                className={`status-pill clickable ${statusPill.tone}`}
+                title={statusPill.label}
+                onClick={statusPill.onClick}
+              >
+                <span className={`status-dot ${statusPill.tone === 'syncing' ? 'pulse-dot' : ''}`} />
+                <span className="status-label">{statusPill.label}</span>
+              </button>
+            ) : (
+              <span className={`status-pill ${statusPill.tone}`} title={statusPill.label}>
+                <span className={`status-dot ${statusPill.tone === 'syncing' ? 'pulse-dot' : ''}`} />
+                <span className="status-label">{statusPill.label}</span>
+              </span>
+            ))}
         </div>
+
         <div className="header-actions">
-          <button className="icon-btn" onClick={() => handleAction('refresh')} title={t.refresh} disabled={loading}>
-            <Icons.Refresh />
-          </button>
-          <button className="icon-btn" onClick={() => browser.runtime.openOptionsPage()} title={t.settings}>
-            <Icons.Settings />
+          {hydrated && isConfigured && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => sendAction({ action: 'refresh', force: true })}
+              disabled={!settings.gistId || isBusy}
+              title={t.refreshTitle}
+              aria-label={t.refreshTitle}
+            >
+              <Icons.Refresh size={15} spinning={pendingAction === 'refresh'} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={handleOpenSettings}
+            title={t.settingsTitle}
+            aria-label={t.settingsTitle}
+          >
+            <Icons.Settings size={15} />
           </button>
         </div>
       </header>
-    );
-  }
 
-  function renderSearch() {
-    return (
-      <section className="search-section" aria-label={t.searchPlaceholder}>
-        <div className="search-box">
-          <span className="search-icon"><Icons.Search /></span>
+      <section className="search-bar-wrap">
+        <div className="search-field">
+          <span className="search-icon">
+            <Icons.Search size={15} />
+          </span>
           <input
-            type="search"
+            ref={searchInputRef}
+            type="text"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-controls={visibleItems.length > 0 ? BOOKMARK_LISTBOX_ID : undefined}
+            aria-activedescendant={safeActiveIndex >= 0 ? `bm-opt-${safeActiveIndex}` : undefined}
+            aria-expanded={visibleItems.length > 0}
+            aria-label={t.searchPlaceholder}
             value={searchQuery}
             onChange={event => setSearchQuery(event.target.value)}
-            placeholder={getSearchPlaceholder()}
-            aria-label={t.searchPlaceholder}
+            placeholder={t.searchPlaceholder}
+            autoComplete="off"
+            spellCheck={false}
           />
+          {searchQuery && (
+            <button
+              type="button"
+              className="search-clear-btn"
+              onClick={() => {
+                setSearchQuery('');
+                searchInputRef.current?.focus();
+              }}
+              aria-label={t.clearSearch}
+            >
+              <Icons.Close size={13} />
+            </button>
+          )}
         </div>
 
-        {searchQuery.trim() && (
-          <div className="search-results">
-            {searchLoading && <div className="search-status">{t.searching}</div>}
-            {!searchLoading && searchError && <div className="search-status error">{searchError}</div>}
-            {!searchLoading && !searchError && searchResults.length === 0 && <div className="search-status">{t.noSearchResults}</div>}
-            {!searchLoading && !searchError && searchResults.map(item => (
-              <button key={item.id} className="search-result" type="button" onClick={() => openBookmark(item)}>
-                <span className="search-result-main">
-                  <span className="search-result-title">{item.title || item.url}</span>
-                  <span className="search-result-url">{getSearchUrlLabel(item.url ?? '')}</span>
-                </span>
-                <span className="search-result-icon"><Icons.External /></span>
-              </button>
-            ))}
+        {folderFacets.length > 0 && (
+          <div
+            ref={folderStripRef}
+            className={`folder-strip ${folderStripOverflowClass}`}
+            role="group"
+            aria-label={t.tabRecent}
+            onWheel={handleFolderStripWheel}
+          >
+            <button
+              type="button"
+              aria-pressed={!selectedFolder}
+              className={`folder-chip ${!selectedFolder ? 'active' : ''}`}
+              onClick={() => handleSelectFolder('')}
+            >
+              <Icons.Clock size={12} />
+              <span>{t.tabRecent}</span>
+            </button>
+            {folderFacets.map(facet => {
+              const active = selectedFolder === facet.path;
+              return (
+                <button
+                  key={facet.path}
+                  type="button"
+                  aria-pressed={active}
+                  className={`folder-chip ${active ? 'active' : ''}`}
+                  title={facet.path}
+                  onClick={() => handleSelectFolder(active ? '' : facet.path)}
+                >
+                  <Icons.Folder size={12} />
+                  <span className="folder-chip-label">{facet.label}</span>
+                  <span className="folder-chip-count">{facet.count}</span>
+                </button>
+              );
+            })}
           </div>
         )}
       </section>
-    );
-  }
 
-  function getStatLabel(kind: 'local' | 'remote') {
-    if (theme === 'brutalist') return kind === 'local' ? t.localTotal : t.remoteStorage;
-    if (theme === 'minimal') return kind === 'local' ? t.minimalLocal : t.minimalRemote;
-    return kind === 'local' ? t.local : t.remote;
-  }
-
-  function getStatSub(kind: 'local' | 'remote') {
-    if (theme === 'glass') return kind === 'local' ? t.saved : t.synced;
-    return kind === 'local' ? t.savedBookmarks : t.syncedBookmarks;
-  }
-
-  function renderStats() {
-    if (theme === 'brutalist') {
-      return (
-        <div className="stats-container">
-          {(['local', 'remote'] as const).map(kind => (
-            <div key={kind} className={`stat-card ${kind}`} title={kind === 'remote' ? t.remoteTip : undefined}>
-              <span className="stat-value">{kind === 'local' ? counts.local : counts.remote}</span>
-              <span className="stat-label">{getStatLabel(kind)}</span>
-              <span className={`stat-tag ${kind}`}>{kind === 'local' ? t.localTag : t.remoteTag}</span>
-            </div>
-          ))}
-        </div>
-      );
-    }
-
-    if (theme === 'terminal') {
-      return (
-        <div className="stats-container terminal-stats">
-          <div className="terminal-stat-line">
-            <span className="terminal-stat-key">local.count</span>
-            <span className="terminal-comment">//</span>
-            <span className="terminal-stat-value">{counts.local}</span>
-            <span className="terminal-comment">{t.terminalLocalComment}</span>
-          </div>
-          <div className="terminal-stat-line">
-            <span className="terminal-stat-key">remote.count</span>
-            <span className="terminal-comment">//</span>
-            <span className="terminal-stat-value remote">{counts.remote}</span>
-            <span className="terminal-comment">{t.terminalRemoteComment}</span>
-          </div>
-          <div className="terminal-divider">---------------------------------</div>
-          <div className="terminal-stat-line compact">
-            <span className="terminal-stat-key">{t.terminalStatus}</span>
-            <span className="terminal-state-dot"></span>
-            <span className="terminal-stat-value">{t.terminalInSync}</span>
-          </div>
-        </div>
-      );
-    }
-
-    return (
-      <div className="stats-container">
-        {(['local', 'remote'] as const).map(kind => (
-          <div key={kind} className={`stat-card ${kind}`} title={kind === 'remote' ? t.remoteTip : undefined}>
-            <span className={`stat-mark ${kind}`}></span>
-            <div className="stat-header">
-              <span className="stat-label">{getStatLabel(kind)} {kind === 'remote' && <span className="icon-help"><Icons.Help /></span>}</span>
-              <span className={`stat-badge ${kind}`}></span>
-            </div>
-            <span className="stat-value">{kind === 'local' ? counts.local : counts.remote}</span>
-            <span className="stat-sub">{getStatSub(kind)}</span>
-            <span className={`stat-tag ${kind}`}>{kind === 'local' ? t.localTag : t.remoteTag}</span>
-          </div>
-        ))}
-      </div>
-    );
-  }
-
-  function getActionLabel(action: 'upload' | 'download' | 'enrich') {
-    if (loading) return t.processing;
-    if (action === 'enrich' && isEnrichRunning) return t.stopProcessing;
-    if (action === 'enrich') return enrichmentMode === 'smartEnrichment' ? t.smartEnrich : t.cleanTitles;
-    if (theme === 'brutalist') return action === 'upload' ? t.uploadSlash : t.downloadSlash;
-    if (theme === 'editorial') return action === 'upload' ? t.uploadToRemote : t.downloadFromRemote;
-    if (theme === 'minimal' && locale === 'zh') return action === 'upload' ? '上　传' : '下　载';
-    return action === 'upload' ? t.upload : t.download;
-  }
-
-  function renderTerminalAction(action: 'upload' | 'download' | 'enrich') {
-    if (action === 'upload') {
-      return (
-        <>
-          <span className="command-name">push</span>
-          <span className="command-flag">--remote</span>
-          <span>origin</span>
-          <span className="command-desc">{t.terminalUpload}</span>
-        </>
-      );
-    }
-
-    if (action === 'download') {
-      return (
-        <>
-          <span className="command-name">pull</span>
-          <span className="command-flag">--force</span>
-          <span>origin</span>
-          <span className="command-desc">{t.terminalDownload}</span>
-        </>
-      );
-    }
-
-    return (
-      <>
-        <span className="command-name">{isEnrichRunning ? 'stop' : enrichmentMode === 'smartEnrichment' ? 'enrich' : 'clean-title'}</span>
-        <span className="command-flag">{isEnrichRunning ? '--now' : enrichmentMode === 'smartEnrichment' ? '--ai' : '--title'}</span>
-        <span>local</span>
-        <span className="command-desc">{enrichmentMode === 'smartEnrichment' ? t.terminalEnrich : t.terminalCleanTitles}</span>
-      </>
-    );
-  }
-
-  function renderActionButton(action: 'upload' | 'download' | 'enrich') {
-    const className = action === 'upload' ? 'action-card primary upload' : action === 'download' ? 'action-card secondary download' : 'action-card full-width enrich';
-    const actionName = action === 'upload' ? 'upload' : action === 'download' ? 'download' : isEnrichRunning ? 'stopEnrich' : 'enrich';
-    const icon = action === 'upload' ? <Icons.Upload /> : action === 'download' ? <Icons.Download /> : <Icons.Enrich />;
-
-    return (
-      <button key={action} className={className} onClick={() => handleAction(actionName)} disabled={loading}>
-        {theme === 'terminal' ? renderTerminalAction(action) : (
-          <>
-            <span className="action-icon">{icon}</span>
-            <span>{getActionLabel(action)}</span>
-          </>
-        )}
-      </button>
-    );
-  }
-
-  function renderFooter() {
-    const footerMeta = theme === 'brutalist' ? `v${version}` : theme === 'minimal' ? t.minimalVolume : '';
-
-    return (
-      <footer className="popup-footer">
-        <button className="text-btn danger" onClick={() => confirm(t.confirmClear) && handleAction('clear')} disabled={loading}>
-          {theme === 'terminal' ? (
-            <>
-              <span className="danger-command">rm -rf</span>
-              <span className="clear-path">{t.terminalClearPath}</span>
-            </>
-          ) : (
-            <>
-              <Icons.Trash />
-              <span>{t.clear}</span>
-            </>
-          )}
-        </button>
-        {footerMeta && <span className="footer-meta">{footerMeta}</span>}
-      </footer>
-    );
-  }
-
-  return (
-    <div className="popup" data-theme={theme}>
-      {renderHeader()}
-      {renderSearch()}
-      {renderStats()}
-      <div className="actions-grid">
-        {renderActionButton('upload')}
-        {renderActionButton('download')}
-        {enrichmentMode !== 'hidden' && renderActionButton('enrich')}
-      </div>
-
-      {enrichmentMode !== 'hidden' && enrichStatusText && (
-        <div className={`enrich-status ${enrichJob?.state ?? 'idle'}`}>
-          {enrichStatusText}
-        </div>
+      {hydrated && (
+        <StatusBanners
+          locale={locale}
+          t={t}
+          nowTick={nowTick}
+          isConfigured={isConfigured}
+          isBusy={isBusy}
+          pendingAction={pendingAction}
+          syncStatus={syncStatus}
+          counts={counts}
+          showDownloadConfirm={showDownloadConfirm}
+          onOpenSettings={handleOpenSettings}
+          onSyncAction={sendAction}
+          onCancelDownloadConfirm={handleCancelDownloadConfirm}
+        />
       )}
 
-      {renderFooter()}
+      <BookmarkList
+        listId={BOOKMARK_LISTBOX_ID}
+        items={visibleItems}
+        heading={listHeading}
+        emptyText={emptyText}
+        isLoaded={indexLoaded}
+        remainingCount={remainingCount}
+        activeIndex={safeActiveIndex}
+        isKeyboardNav={keyboardNavActive}
+        hasBottomFade={listHasBottomFade}
+        copiedId={copiedBookmarkId}
+        highlightPattern={highlightPattern}
+        listRef={resultListRef}
+        t={t}
+        onActivate={handlePointerActivate}
+        onOpen={handleOpenBookmark}
+        onCopyUrl={handleCopyUrl}
+        onLoadMore={handleLoadMore}
+      />
+
+      <footer className="sync-dock">
+        <div className="dock-meta-row">
+          <div className="dock-counts">
+            {isConfigured ? (
+              <>
+                <span>{t.localCountShort(counts.local)}</span>
+                <span className="dock-sep">·</span>
+                <span>{t.remoteCountShort(counts.remote)}</span>
+              </>
+            ) : (
+              <span>{t.localCountOnly(counts.local)}</span>
+            )}
+          </div>
+
+          <div className="dock-meta-right">
+            {undoMeta && (
+              <button
+                type="button"
+                className="dock-undo-btn"
+                onClick={() => sendAction({ action: 'undo' })}
+                disabled={isBusy}
+              >
+                <Icons.Undo size={12} />
+                <span>{t.undoLabel}</span>
+              </button>
+            )}
+            <button type="button" className="dock-auto-pill" onClick={handleOpenSettings}>
+              <span className={`footer-dot ${settings.autoSync && isConfigured ? 'active' : ''}`} />
+              <span>
+                {!isConfigured
+                  ? t.unconfiguredHint
+                  : settings.autoSync
+                    ? scheduledCountdown
+                      ? t.autoSyncScheduled(scheduledCountdown)
+                      : t.autoSyncOn(settings.syncDelay)
+                    : t.autoSyncOff}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div className="dock-actions">
+          <button
+            type="button"
+            className="primary-sync-btn"
+            onClick={() => {
+              if (!isConfigured) {
+                handleOpenSettings();
+              } else if (syncStatus.state === 'conflict') {
+                sendAction({ action: 'merge' });
+              } else if (syncStatus.state === 'remote_ahead') {
+                sendAction({ action: 'download' });
+              } else {
+                sendAction({ action: 'sync' });
+              }
+            }}
+            disabled={!hydrated || (isConfigured && (isBusy || syncStatus.state === 'shrinkage'))}
+          >
+            {!isConfigured ? (
+              <Icons.Github size={14} />
+            ) : isBusy ? (
+              <Icons.Spinner size={14} />
+            ) : (
+              <Icons.Refresh size={14} />
+            )}
+            <span>{primaryActionLabel}</span>
+          </button>
+
+          <div className="more-menu-wrap" ref={moreMenuRef}>
+            <button
+              ref={moreBtnRef}
+              type="button"
+              className="more-btn"
+              onClick={() => setShowMoreMenu(prev => !prev)}
+              aria-label={t.moreActions}
+              aria-haspopup="menu"
+              aria-expanded={showMoreMenu}
+              title={t.moreActions}
+            >
+              <Icons.More size={16} />
+            </button>
+
+            {showMoreMenu && (
+              <div className="popover-menu" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-item"
+                  disabled={
+                    !hydrated ||
+                    !isConfigured ||
+                    isBusy ||
+                    syncStatus.state === 'conflict' ||
+                    syncStatus.state === 'shrinkage'
+                  }
+                  onClick={() => sendAction({ action: 'upload' })}
+                >
+                  <Icons.Upload size={14} />
+                  <span>{t.menuForceUpload}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-item"
+                  disabled={!isConfigured || !settings.gistId || isBusy}
+                  onClick={() => {
+                    setShowMoreMenu(false);
+                    if (counts.local > 0) setShowDownloadConfirm(true);
+                    else sendAction({ action: 'download' });
+                  }}
+                >
+                  <Icons.Download size={14} />
+                  <span>{t.menuDownload}</span>
+                </button>
+                <div className="popover-divider" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-item"
+                  disabled={exporting}
+                  onClick={() => handleExport('json')}
+                >
+                  <Icons.Database size={14} />
+                  <span>{t.menuExportJson}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="popover-item"
+                  disabled={exporting}
+                  onClick={() => handleExport('html')}
+                >
+                  <Icons.External size={14} />
+                  <span>{t.menuExportHtml}</span>
+                </button>
+                {settings.gistId && (
+                  <>
+                    <div className="popover-divider" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="popover-item"
+                      onClick={() => {
+                        setShowMoreMenu(false);
+                        browser.tabs.create({ url: getGistHtmlUrl(settings.gistId) }).catch(err => {
+                          pushToast(
+                            'error',
+                            err instanceof Error ? err.message : getSyncErrorMessage('UNKNOWN', locale)
+                          );
+                        });
+                      }}
+                    >
+                      <Icons.Github size={14} />
+                      <span>{t.menuOpenGist}</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </footer>
+
+      {toast && (
+        <div className="floating-toast-host" aria-live="polite">
+          <div className={`floating-toast ${toast.tone}`} role="status">
+            {toast.message}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

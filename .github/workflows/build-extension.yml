@@ -24,8 +24,14 @@ jobs:
       - name: Install dependencies
         run: cd extension && bun install --frozen-lockfile
 
+      - name: Run unit tests
+        run: cd extension && bun test
+
       - name: Build Chrome extension
         run: cd extension && bun run build
+
+      - name: Typecheck extension
+        run: cd extension && bunx tsc --noEmit
 
       - name: Build Firefox extension
         run: cd extension && bun run build:firefox
@@ -53,34 +59,32 @@ jobs:
           body: |
             ## Re:Mark Browser Extension
 
-            AI-enhanced bookmark knowledge base
+            Native browser bookmark sync and instant search backed by GitHub Gist.
 
             ### Installation
 
-            **Chrome/Edge:**
+            **Chrome / Edge:**
             1. Download `remark-chrome.zip`
             2. Unzip the file
-            3. Open Chrome/Edge and go to `chrome://extensions/`
-            4. Enable "Developer mode"
-            5. Click "Load unpacked" and select the unzipped folder
+            3. Open `chrome://extensions/` (or `edge://extensions/`)
+            4. Enable **Developer mode**
+            5. Click **Load unpacked** and select the unzipped folder
 
             **Firefox:**
             1. Download `remark-firefox.zip`
             2. Unzip the file
-            3. Open Firefox and go to `about:debugging#/runtime/this-firefox`
-            4. Click "Load Temporary Add-on"
-            5. Select any file in the unzipped folder
+            3. Open `about:debugging#/runtime/this-firefox`
+            4. Click **Load Temporary Add-on**
+            5. Select `manifest.json` inside the unzipped folder
 
-            ### Features
-            - Sync bookmarks with GitHub Gist
-            - AI-powered content enrichment
-            - Multi-browser support
-            - Auto-sync capabilities
-
-            ### Download
-            Choose the appropriate version for your browser:
-            - Chrome/Edge: `remark-chrome.zip`
-            - Firefox: `remark-firefox.zip`
+            ### Highlights
+            - Cross-browser native bookmark sync via private GitHub Gist (Chrome / Edge / Firefox)
+            - Smart sync, ETag-conditional polling, auto-pull & auto-push with shrinkage guard
+            - Token expiry and sync failure alerts with one-click recovery & diagnostics
+            - Three-way conflict resolution with diff preview & incremental bookmark reconciliation
+            - Instant keyboard-navigable search, folder filter chips, Favicons & `rm` Omnibox search
+            - One-click undo snapshot & local JSON / Netscape HTML backup and restore
+            - Adaptive System / Light / Dark UI with English and Chinese localization
           files: |
             extension/remark-chrome.zip
             extension/remark-firefox.zip

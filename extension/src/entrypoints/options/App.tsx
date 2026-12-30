@@ -1,442 +1,1692 @@
-import { useState, useEffect } from 'react';
-import { getSettings, saveSettings } from '../../utils/storage';
-import { THEME_OPTIONS } from '../../utils/themes';
-import { getEnrichmentMode } from '../../utils/enrichmentMode';
-import { ensureServicePermissionsDuringUserGesture } from '../../utils/servicePermissions';
-import type { Settings, ThemeName } from '../../types';
+import { Activity, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { browser } from 'wxt/browser';
+import type { Browser } from 'wxt/browser';
+import { Icons } from '../../components/Icons';
+import type {
+  BackgroundRequest,
+  DiscoveredGist,
+  GitHubConnectionResult,
+  LanguagePreference,
+  Settings,
+  SyncLogEntry,
+  SyncStatusRecord,
+  ThemeName,
+  UndoSnapshotMeta
+} from '../../types';
+import {
+  buildBackupPayload,
+  MAX_BACKUP_IMPORT_BYTES,
+  parseAnyBackupFile,
+  triggerHtmlFileDownload,
+  triggerJsonFileDownload
+} from '../../utils/backup';
+import {
+  countBookmarks,
+  countBookmarkTree,
+  flattenBookmarkTree,
+  getBookmarkTree
+} from '../../utils/bookmarks';
+import {
+  discoverRemarkGists,
+  getGistHtmlUrl,
+  GistError,
+  isAuthFailureCode,
+  testGitHubConnection
+} from '../../utils/gist';
+import { formatCountdown, formatRelativeTime, getSyncErrorMessage, resolveLocale } from '../../utils/i18n';
+import { sendBackgroundMessage } from '../../utils/messaging';
+import {
+  clearSyncLogs,
+  DEFAULT_SETTINGS,
+  getOptionsBootstrapState,
+  MAX_SYNC_DELAY_MINUTES,
+  MIN_SYNC_DELAY_MINUTES,
+  normalizeLanguage,
+  normalizeRemoteCheckInterval,
+  normalizeSyncDelay,
+  saveSettings,
+  SYNC_LOGS_KEY,
+  SYNC_STATUS_KEY,
+  UNDO_SNAPSHOT_META_KEY
+} from '../../utils/storage';
+import { applyThemeToDocument, normalizeTheme, THEME_OPTIONS } from '../../utils/themes';
+import { SyncActivitySection } from './components/SyncActivitySection';
+import { OPTIONS_COPY } from './copy';
+import '../../styles/tokens.css';
 import './style.css';
 
-const Icons = {
-  Github: () => (
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>
-  ),
-  Globe: () => (
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-  ),
-  Sync: () => (
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21.5 2v6h-6"/><path d="M21.34 15.57a10 10 0 1 1-.57-8.38"/><path d="M2.5 22v-6h6"/><path d="M2.66 8.43a10 10 0 1 1 .57 8.38"/></svg>
-  ),
-  Shield: () => (
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-  ),
-  Check: () => (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
-  ),
-  Eye: () => (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-  ),
-  EyeOff: () => (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
-  )
-};
+type NavTab = 'sync' | 'preferences' | 'data' | 'activity';
+
+interface PendingRestoreState {
+  filename: string;
+  content: string;
+  bookmarkCount: number;
+}
+
+interface ToastState {
+  tone: 'success' | 'error' | 'info';
+  message: string;
+}
+
+const GITHUB_TOKEN_CREATE_URL = 'https://github.com/settings/tokens/new?scopes=gist&description=Re:Mark';
+const CHROME_SHORTCUTS_URL = 'chrome://extensions/shortcuts';
+const DELAY_PRESETS = [1, 3, 5, 15, 30] as const;
+const REMOTE_CHECK_PRESETS = [0, 15, 30, 60] as const;
+const LANGUAGE_OPTIONS: LanguagePreference[] = ['auto', 'en', 'zh'];
+const VALID_TABS: readonly NavTab[] = ['sync', 'preferences', 'data', 'activity'];
+const TIME_TICK_INTERVAL_MS = 30_000;
+
+function readInitialTab(): NavTab {
+  if (typeof window === 'undefined') return 'sync';
+  const hash = window.location.hash.replace(/^#/, '') as NavTab;
+  return VALID_TABS.includes(hash) ? hash : 'sync';
+}
 
 export default function App() {
-  const [settings, setSettings] = useState<Settings>({
-    githubToken: '',
-    gistId: '',
-    aiApiKey: '',
-    aiApiUrl: 'https://api.deepseek.com/v1/chat/completions',
-    aiModel: 'deepseek-chat',
-    jinaApiKey: '',
-    enableSmartEnrichment: false,
-    enrichmentConcurrency: 10,
-    titleLanguage: 'auto',
-    autoSync: false,
-    syncDelay: 5,
-    theme: 'brutalist'
-  });
-  const [saved, setSaved] = useState(false);
-  const [lang, setLang] = useState('en');
-  const [showGithubToken, setShowGithubToken] = useState(false);
-  const [showAiApiKey, setShowAiApiKey] = useState(false);
-  const [showJinaApiKey, setShowJinaApiKey] = useState(false);
-  const [useCustomTitleLanguage, setUseCustomTitleLanguage] = useState(false);
+  const [hydrated, setHydrated] = useState(false);
+  const [activeTab, setActiveTab] = useState<NavTab>(readInitialTab);
+  const [savedSettings, setSavedSettings] = useState<Settings>(DEFAULT_SETTINGS);
+  const [draft, setDraft] = useState<Settings>(DEFAULT_SETTINGS);
+  const [syncDelayText, setSyncDelayText] = useState(String(DEFAULT_SETTINGS.syncDelay));
+  const [syncStatus, setSyncStatus] = useState<SyncStatusRecord>({ state: 'idle' });
+  const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>([]);
+  const [undoMeta, setUndoMeta] = useState<UndoSnapshotMeta | null>(null);
+  const [localCount, setLocalCount] = useState(0);
+  const [remoteCount, setRemoteCount] = useState(0);
+  const [popupShortcut, setPopupShortcut] = useState<string | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  const [showToken, setShowToken] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [syncingNow, setSyncingNow] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
+  const [discoveredGists, setDiscoveredGists] = useState<DiscoveredGist[] | null>(null);
+  const [testResult, setTestResult] = useState<GitHubConnectionResult | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const [pendingRestore, setPendingRestore] = useState<PendingRestoreState | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const [undoing, setUndoing] = useState(false);
+  const [showClearConfirm, setShowClearConfirm] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [confirmForceUpload, setConfirmForceUpload] = useState<'shrinkage' | 'conflict' | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const liveLocalCountLoadedRef = useRef(false);
+  const testRequestIdRef = useRef(0);
+  const discoverRequestIdRef = useRef(0);
+  const fileReadSeqRef = useRef(0);
+
+  const locale = useMemo(() => resolveLocale(draft.language), [draft.language]);
+  const t = OPTIONS_COPY[locale];
+  const canOpenChromiumShortcuts =
+    typeof navigator !== 'undefined' && !/firefox/i.test(navigator.userAgent);
+
+  const isDirty = useMemo(() => {
+    const trimmedDelay = syncDelayText.trim();
+    const effectiveDelay =
+      trimmedDelay === '' ? savedSettings.syncDelay : normalizeSyncDelay(trimmedDelay);
+    const normalizedInterval = normalizeRemoteCheckInterval(draft.remoteCheckInterval);
+    return (
+      draft.githubToken.trim() !== savedSettings.githubToken ||
+      draft.gistId.trim() !== savedSettings.gistId ||
+      draft.autoSync !== savedSettings.autoSync ||
+      effectiveDelay !== savedSettings.syncDelay ||
+      draft.autoPull !== savedSettings.autoPull ||
+      normalizedInterval !== savedSettings.remoteCheckInterval
+    );
+  }, [draft, savedSettings, syncDelayText]);
+
+  function cancelPendingChecks() {
+    testRequestIdRef.current += 1;
+    discoverRequestIdRef.current += 1;
+    setTesting(false);
+    setDiscovering(false);
+  }
+
+  function pushToast(tone: ToastState['tone'], message: string) {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    setToast({ tone, message });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3200);
+  }
+
+  async function refreshLocalCount() {
+    try {
+      const tree = await getBookmarkTree();
+      liveLocalCountLoadedRef.current = true;
+      setLocalCount(countBookmarkTree(tree));
+    } catch {}
+  }
 
   useEffect(() => {
-    loadSettings();
-    detectLanguage();
+    document.title = t.pageTitle;
+    document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
+  }, [locale, t.pageTitle]);
+
+  useEffect(() => {
+    let active = true;
+
+    getOptionsBootstrapState()
+      .then(bootstrap => {
+        if (!active) return;
+        setSavedSettings(bootstrap.settings);
+        setDraft(bootstrap.settings);
+        setSyncDelayText(String(bootstrap.settings.syncDelay));
+        setSyncStatus(bootstrap.syncStatus);
+        setSyncLogs(bootstrap.syncLogs);
+        setUndoMeta(bootstrap.undoMeta);
+        setLocalCount(prev => (liveLocalCountLoadedRef.current ? prev : bootstrap.localCount));
+        setRemoteCount(bootstrap.remoteCount);
+        applyThemeToDocument(bootstrap.settings.theme);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setHydrated(true);
+      });
+
+    browser.commands
+      ?.getAll?.()
+      .then(commands => {
+        if (!active) return;
+        const popupCmd = commands.find(
+          cmd => cmd.name === '_execute_action' || cmd.name === '_execute_browser_action'
+        );
+        setPopupShortcut(popupCmd?.shortcut ?? '');
+      })
+      .catch(() => {});
+
+    refreshLocalCount();
+    const interval = window.setInterval(() => {
+      if (!document.hidden) setNowTick(Date.now());
+    }, TIME_TICK_INTERVAL_MS);
+
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
   }, []);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = settings.theme;
-  }, [settings.theme]);
+    applyThemeToDocument(draft.theme);
+    if (draft.theme !== 'system') return undefined;
 
-  function detectLanguage() {
-    const userLang = navigator.language || 'en';
-    setLang(userLang.startsWith('zh') ? 'zh' : 'en');
-  }
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const onSystemThemeChange = () => applyThemeToDocument('system');
+    media.addEventListener('change', onSystemThemeChange);
+    return () => media.removeEventListener('change', onSystemThemeChange);
+  }, [draft.theme]);
 
-  async function loadSettings() {
-    const data = await getSettings();
-    setSettings(data);
-    setUseCustomTitleLanguage(data.titleLanguage !== 'auto');
-  }
+  useEffect(() => {
+    if (syncStatus.state !== 'shrinkage' && syncStatus.state !== 'conflict') {
+      setConfirmForceUpload(null);
+    }
+  }, [syncStatus.state]);
 
-  async function handleSave() {
+  useEffect(() => {
+    const onStorageChange = (changes: Record<string, Browser.storage.StorageChange>, areaName: string) => {
+      if (areaName !== 'local') return;
+      if (changes[SYNC_STATUS_KEY]) {
+        const nextStatus = changes[SYNC_STATUS_KEY].newValue as SyncStatusRecord | undefined;
+        setSyncStatus(nextStatus ?? { state: 'idle' });
+      }
+      if (changes[SYNC_LOGS_KEY]) {
+        const nextLogs = changes[SYNC_LOGS_KEY].newValue as SyncLogEntry[] | undefined;
+        setSyncLogs(nextLogs ?? []);
+      }
+      if (changes[UNDO_SNAPSHOT_META_KEY]) {
+        const nextUndo = changes[UNDO_SNAPSHOT_META_KEY].newValue as UndoSnapshotMeta | undefined;
+        setUndoMeta(nextUndo ?? null);
+      }
+      const nextCount = changes.localCount?.newValue;
+      if (typeof nextCount === 'number') {
+        setLocalCount(nextCount);
+      }
+      if (changes.remoteCount) {
+        const nextRemoteCount = changes.remoteCount.newValue;
+        setRemoteCount(typeof nextRemoteCount === 'number' ? nextRemoteCount : 0);
+      }
+      const nextGistId = changes.gistId?.newValue;
+      if (typeof nextGistId === 'string') {
+        setSavedSettings(prev => ({ ...prev, gistId: nextGistId }));
+        setDraft(prev => (prev.gistId ? prev : { ...prev, gistId: nextGistId }));
+      }
+      if (changes.theme?.newValue !== undefined) {
+        const nextTheme = normalizeTheme(changes.theme.newValue);
+        setSavedSettings(prev => ({ ...prev, theme: nextTheme }));
+        setDraft(prev => ({ ...prev, theme: nextTheme }));
+        applyThemeToDocument(nextTheme);
+      }
+      if (changes.language?.newValue !== undefined) {
+        const nextLanguage = normalizeLanguage(changes.language.newValue);
+        setSavedSettings(prev => ({ ...prev, language: nextLanguage }));
+        setDraft(prev => ({ ...prev, language: nextLanguage }));
+      }
+    };
+
+    browser.storage.onChanged.addListener(onStorageChange);
+    return () => browser.storage.onChanged.removeListener(onStorageChange);
+  }, []);
+
+  const handleWindowKeyDown = useEffectEvent((event: KeyboardEvent) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      if (isDirty && !saving) {
+        handleSave(false);
+      }
+    }
+  });
+
+  const handleBeforeUnload = useEffectEvent((event: BeforeUnloadEvent) => {
+    if (!isDirty) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
+
+  useEffect(() => {
+    window.addEventListener('keydown', handleWindowKeyDown);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('keydown', handleWindowKeyDown);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, []);
+
+  async function handleSave(triggerSyncAfter = false) {
+    if (saving || (triggerSyncAfter && isSyncBusy)) return;
+    setSaving(true);
     try {
-      const normalizedSettings = {
-        ...settings,
-        titleLanguage: useCustomTitleLanguage ? settings.titleLanguage.trim() || 'auto' : 'auto'
+      const trimmedDelay = syncDelayText.trim();
+      const normalizedDelay =
+        trimmedDelay === '' ? savedSettings.syncDelay : normalizeSyncDelay(trimmedDelay);
+      const nextPayload: Partial<Settings> = {
+        githubToken: draft.githubToken.trim(),
+        gistId: draft.gistId.trim(),
+        autoSync: draft.autoSync,
+        syncDelay: normalizedDelay,
+        autoPull: draft.autoPull,
+        remoteCheckInterval: normalizeRemoteCheckInterval(draft.remoteCheckInterval)
       };
-      const mode = getEnrichmentMode(normalizedSettings);
-      if (mode !== 'hidden') await ensureServicePermissionsDuringUserGesture(settings, mode);
 
-      await saveSettings(normalizedSettings);
-      setSettings(normalizedSettings);
-      setUseCustomTitleLanguage(normalizedSettings.titleLanguage !== 'auto');
-      setSaved(true);
-      setTimeout(() => setSaved(false), 2000);
+      cancelPendingChecks();
+      setTestResult(null);
+      setDiscoveredGists(null);
+      setShowToken(false);
+
+      if (triggerSyncAfter && nextPayload.githubToken) {
+        const res = await sendBackgroundMessage({
+          action: 'saveSettingsAndSync',
+          settings: nextPayload
+        });
+        const persisted = res?.data?.settings as Settings | undefined;
+        if (persisted) {
+          setSavedSettings(persisted);
+          setDraft(prev => ({
+            ...persisted,
+            theme: prev.theme,
+            language: prev.language
+          }));
+          setSyncDelayText(String(persisted.syncDelay));
+        } else if (res?.success) {
+          const fallbackSaved: Settings = { ...savedSettings, ...nextPayload };
+          setSavedSettings(fallbackSaved);
+          setDraft(prev => ({
+            ...fallbackSaved,
+            theme: prev.theme,
+            language: prev.language
+          }));
+          setSyncDelayText(String(fallbackSaved.syncDelay));
+        }
+
+        if (res?.success) {
+          await refreshLocalCount();
+          pushToast('success', t.savedAndSyncedToast);
+        } else {
+          pushToast('error', res?.error || getSyncErrorMessage(res?.code, locale));
+        }
+      } else {
+        const next = await saveSettings(nextPayload);
+        setSavedSettings(next);
+        setDraft(prev => ({
+          ...next,
+          theme: prev.theme,
+          language: prev.language
+        }));
+        setSyncDelayText(String(next.syncDelay));
+        pushToast('success', t.savedToast);
+      }
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'Failed to save or request permission');
+      pushToast('error', err instanceof Error ? err.message : 'Save failed');
+    } finally {
+      setSaving(false);
     }
   }
 
-  function updateField(field: keyof Settings, value: any) {
-    setSettings(prev => ({ ...prev, [field]: value }));
+  function handleDiscard() {
+    cancelPendingChecks();
+    setShowToken(false);
+    setDraft(prev => ({
+      ...savedSettings,
+      theme: prev.theme,
+      language: prev.language
+    }));
+    setSyncDelayText(String(savedSettings.syncDelay));
+    setTestResult(null);
+    setDiscoveredGists(null);
   }
 
-  const t = lang === 'zh' ? {
-    title: 'Re:Mark 设置',
-    githubConfig: 'GitHub 配置',
-    githubToken: 'GitHub Token',
-    githubTokenPlaceholder: 'ghp_xxxxxxxxxxxx',
-    githubTokenHint: '创建 Token',
-    githubTokenScope: '权限',
-    gistId: 'Gist ID（可选）',
-    gistIdPlaceholder: '首次上传时自动生成',
-    gistIdHint: '留空自动创建，或粘贴已有 Gist ID',
-    aiConfig: 'AI 配置',
-    aiConfigDesc: '扩展直接调用你的 AI 服务；未配置 AI Key 时不会显示标题清理按钮。',
-    aiApiKey: 'AI API Key',
-    aiApiKeyPlaceholder: 'sk-xxxxxxxxxxxx',
-    aiApiKeyHint: '用于生成短标题；保存在本机 storage.local 中。',
-    aiApiUrl: 'AI API URL',
-    aiApiUrlPlaceholder: 'https://api.deepseek.com/v1/chat/completions',
-    aiApiUrlHint: '兼容 OpenAI Chat Completions 的接口地址。',
-    aiModel: 'AI 模型',
-    aiModelPlaceholder: 'deepseek-chat',
-    jinaApiKey: 'Jina API Key',
-    jinaApiKeyPlaceholder: 'jina_xxxxxxxxxxxx',
-    jinaApiKeyHint: '开启智能富化时必填；不再使用 Jina Free。',
-    enableSmartEnrichment: '启用智能富化',
-    smartEnrichmentDesc: '需要同时配置 AI Key 和 Jina Key，扩展会抓取正文并生成摘要、标签。',
-    enrichmentConcurrency: '并发数',
-    enrichmentConcurrencyHint: '每批同时处理的书签数量，默认 10。遇到 429 会自动退避重试。',
-    titleLanguage: '标题语言',
-    titleLanguageHint: '自定义时会把输入内容插入提示词，例如“中文”。WebDAV、API、SDK、品牌名等关键术语会保留原文。',
-    titleLanguageAuto: '自动',
-    titleLanguageCustom: '自定义',
-    titleLanguagePlaceholder: '例如：中文',
-    autoSync: '自动同步',
-    enableAutoSync: '启用自动同步',
-    autoSyncDesc: '书签变化后自动上传（带延迟）',
-    syncDelay: '同步延迟（分钟）',
-    syncDelayHint: '自动上传前的等待时间',
-    appearance: '外观',
-    theme: '主题',
-    themeHint: '选择扩展弹窗和设置页的视觉主题',
-    saveSettings: '保存设置',
-    saved: '已保存！',
-    privacyTitle: '隐私与权限说明',
-    privacyLocal: 'GitHub Token 仅保存在本机 storage.local 中，用于访问你自己的 Gist，不会上传到其他服务器。',
-    privacyUsage: '书签数据只会在你手动或自动同步时发送到你配置的 Gist 或可选的 Web 服务，开发者不会收集。',
-    permissionsTitle: '所需权限',
-    permissions: [
-      'bookmarks：读取和还原你的书签结构以便同步/清空',
-      'storage：在本机保存设置、计数和凭据',
-      'notifications：在同步或富化完成时提醒你',
-      'alarms：在长任务中分批继续处理标题清理或智能富化'
-    ]
-  } : {
-    title: 'Re:Mark Settings',
-    githubConfig: 'GitHub Configuration',
-    githubToken: 'GitHub Token',
-    githubTokenPlaceholder: 'ghp_xxxxxxxxxxxx',
-    githubTokenHint: 'Create token',
-    githubTokenScope: 'scope',
-    gistId: 'Gist ID (Optional)',
-    gistIdPlaceholder: 'Auto-generated on first upload',
-    gistIdHint: 'Leave empty to auto-create, or paste existing Gist ID',
-    aiConfig: 'AI Configuration',
-    aiConfigDesc: 'The extension calls your AI service directly; the title cleanup action is hidden until an AI key is configured.',
-    aiApiKey: 'AI API Key',
-    aiApiKeyPlaceholder: 'sk-xxxxxxxxxxxx',
-    aiApiKeyHint: 'Used to generate concise titles and stored locally in storage.local.',
-    aiApiUrl: 'AI API URL',
-    aiApiUrlPlaceholder: 'https://api.deepseek.com/v1/chat/completions',
-    aiApiUrlHint: 'OpenAI Chat Completions compatible endpoint.',
-    aiModel: 'AI Model',
-    aiModelPlaceholder: 'deepseek-chat',
-    jinaApiKey: 'Jina API Key',
-    jinaApiKeyPlaceholder: 'jina_xxxxxxxxxxxx',
-    jinaApiKeyHint: 'Required for Smart Enrich; Jina Free is not used.',
-    enableSmartEnrichment: 'Enable Smart Enrich',
-    smartEnrichmentDesc: 'Requires both AI and Jina keys; the extension fetches page content and generates summaries and tags.',
-    enrichmentConcurrency: 'Concurrency',
-    enrichmentConcurrencyHint: 'Bookmarks processed in parallel per batch. Default is 10. 429 errors use automatic backoff.',
-    titleLanguage: 'Title Language',
-    titleLanguageHint: 'Custom input is inserted into the prompt, for example "Chinese". Key terms such as WebDAV, API, SDK, and brand names are preserved.',
-    titleLanguageAuto: 'Auto',
-    titleLanguageCustom: 'Custom',
-    titleLanguagePlaceholder: 'Example: Chinese',
-    autoSync: 'Auto Sync',
-    enableAutoSync: 'Enable auto sync',
-    autoSyncDesc: 'Automatically upload bookmarks after changes (with delay)',
-    syncDelay: 'Sync Delay (minutes)',
-    syncDelayHint: 'Wait time before auto-uploading changes',
-    appearance: 'Appearance',
-    theme: 'Theme',
-    themeHint: 'Choose the visual theme for the extension popup and settings page',
-    saveSettings: 'Save Settings',
-    saved: 'Saved!',
-    privacyTitle: 'Privacy & Permissions',
-    privacyLocal: 'GitHub Token is stored locally (storage.local) and only used to access your own Gist.',
-    privacyUsage: 'Bookmarks are sent only when you trigger sync to your configured Gist or optional web service; the developer does not receive your data.',
-    permissionsTitle: 'Permissions',
-    permissions: [
-      'bookmarks: read/restore your bookmark tree for sync/clear',
-      'storage: save settings, counts, and credentials locally',
-      'notifications: show status for sync/enrich actions',
-      'alarms: continue title cleanup or smart enrichment in batches'
-    ]
-  };
+  async function handleThemeChange(nextTheme: ThemeName) {
+    const previousTheme = savedSettings.theme;
+    setDraft(prev => ({ ...prev, theme: nextTheme }));
+    applyThemeToDocument(nextTheme);
+    try {
+      const updated = await saveSettings({ theme: nextTheme });
+      setSavedSettings(prev => ({ ...prev, theme: updated.theme }));
+      pushToast('info', t.themeSavedToast);
+    } catch (err) {
+      setDraft(prev => ({ ...prev, theme: previousTheme }));
+      applyThemeToDocument(previousTheme);
+      pushToast('error', err instanceof Error ? err.message : 'Save failed');
+    }
+  }
+
+  async function handleLanguageChange(nextLanguage: LanguagePreference) {
+    const previousLanguage = savedSettings.language;
+    setDraft(prev => ({ ...prev, language: nextLanguage }));
+    try {
+      const updated = await saveSettings({ language: nextLanguage });
+      setSavedSettings(prev => ({ ...prev, language: updated.language }));
+      const nextLocale = resolveLocale(updated.language);
+      pushToast('info', OPTIONS_COPY[nextLocale].languageSavedToast);
+    } catch (err) {
+      setDraft(prev => ({ ...prev, language: previousLanguage }));
+      pushToast('error', err instanceof Error ? err.message : 'Save failed');
+    }
+  }
+
+  async function handleTestConnection() {
+    if (testing) return;
+    const requestId = ++testRequestIdRef.current;
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const result = await testGitHubConnection(draft.githubToken, draft.gistId);
+      if (testRequestIdRef.current === requestId) {
+        setTestResult(result);
+      }
+    } catch (err) {
+      if (testRequestIdRef.current === requestId) {
+        pushToast('error', err instanceof Error ? err.message : getSyncErrorMessage('UNKNOWN', locale));
+      }
+    } finally {
+      if (testRequestIdRef.current === requestId) {
+        setTesting(false);
+      }
+    }
+  }
+
+  async function handleDiscoverGists() {
+    if (discovering || !draft.githubToken.trim()) return;
+    const requestId = ++discoverRequestIdRef.current;
+    setDiscovering(true);
+    try {
+      const list = await discoverRemarkGists(draft.githubToken);
+      if (discoverRequestIdRef.current === requestId) {
+        setDiscoveredGists(list);
+      }
+    } catch (err) {
+      if (discoverRequestIdRef.current === requestId) {
+        const code = err instanceof GistError ? err.code : 'UNKNOWN';
+        const detail = err instanceof GistError ? err.detail : String(err);
+        pushToast('error', getSyncErrorMessage(code, locale, { fallback: detail }));
+      }
+    } finally {
+      if (discoverRequestIdRef.current === requestId) {
+        setDiscovering(false);
+      }
+    }
+  }
+
+  async function handleCopyGistId() {
+    const id = draft.gistId.trim();
+    if (!id) return;
+    try {
+      await navigator.clipboard.writeText(id);
+      pushToast('info', t.copiedGistToast);
+    } catch {}
+  }
+
+  async function handleExport(format: 'json' | 'html') {
+    try {
+      const tree = await getBookmarkTree();
+      const items = flattenBookmarkTree(tree);
+      const count = countBookmarks(items);
+      if (format === 'json') {
+        triggerJsonFileDownload(buildBackupPayload(items));
+      } else {
+        triggerHtmlFileDownload(items);
+      }
+      pushToast('success', t.exportedToast(count, format.toUpperCase()));
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Export failed');
+    }
+  }
+
+  async function handleBackupFileSelected(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    if (file.size > MAX_BACKUP_IMPORT_BYTES) {
+      setPendingRestore(null);
+      pushToast('error', t.invalidBackupToast('File exceeds maximum allowed size (16 MB)'));
+      return;
+    }
+
+    const seq = ++fileReadSeqRef.current;
+    try {
+      const content = await file.text();
+      if (seq !== fileReadSeqRef.current) return;
+      const parsed = parseAnyBackupFile(content, file.name);
+      setPendingRestore({
+        filename: file.name,
+        content,
+        bookmarkCount: countBookmarks(parsed.items)
+      });
+    } catch (err) {
+      if (seq !== fileReadSeqRef.current) return;
+      setPendingRestore(null);
+      pushToast('error', t.invalidBackupToast(err instanceof Error ? err.message : String(err)));
+    }
+  }
+
+  async function handleConfirmRestore() {
+    if (!pendingRestore || restoring) return;
+    setRestoring(true);
+    try {
+      const response = await sendBackgroundMessage({
+        action: 'restoreBackup',
+        content: pendingRestore.content,
+        filename: pendingRestore.filename
+      });
+
+      if (!response?.success) {
+        pushToast('error', response?.error || 'Restore failed');
+        return;
+      }
+
+      setPendingRestore(null);
+      await refreshLocalCount();
+      pushToast('success', t.restoredToast(Number(response.data?.count ?? 0)));
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : getSyncErrorMessage('UNKNOWN', locale));
+    } finally {
+      setRestoring(false);
+    }
+  }
+
+  async function handleUndo() {
+    if (undoing) return;
+    setUndoing(true);
+    try {
+      const response = await sendBackgroundMessage({ action: 'undo' });
+      if (!response?.success) {
+        pushToast('error', response?.error || 'Undo failed');
+        return;
+      }
+      await refreshLocalCount();
+      pushToast('success', t.undoneToast(Number(response.data?.count ?? 0)));
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : getSyncErrorMessage('UNKNOWN', locale));
+    } finally {
+      setUndoing(false);
+    }
+  }
+
+  async function handleConfirmClear() {
+    if (clearing) return;
+    setClearing(true);
+    try {
+      const response = await sendBackgroundMessage({ action: 'clear' });
+      if (!response?.success) {
+        pushToast('error', response?.error || 'Clear failed');
+        return;
+      }
+      setShowClearConfirm(false);
+      await refreshLocalCount();
+      pushToast('success', t.clearedToast);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : getSyncErrorMessage('UNKNOWN', locale));
+    } finally {
+      setClearing(false);
+    }
+  }
+
+  function handleSelectTab(tab: NavTab) {
+    if (tab !== 'data') {
+      setShowClearConfirm(false);
+    }
+    setActiveTab(tab);
+    try {
+      window.history.replaceState(null, '', `#${tab}`);
+    } catch {}
+  }
+
+  async function handleQuickSync() {
+    if (syncingNow || !savedSettings.githubToken || syncStatus.state === 'syncing') return;
+    setSyncingNow(true);
+    try {
+      const response = await sendBackgroundMessage({ action: 'sync' });
+      if (!response) return;
+      if (!response.success) {
+        pushToast('error', response.error || getSyncErrorMessage(response.code, locale));
+        return;
+      }
+      if (response.data?.mode === 'noop') {
+        pushToast('info', t.alreadyUpToDateToast);
+      } else {
+        await refreshLocalCount();
+        pushToast('success', t.syncedNowToast);
+      }
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : getSyncErrorMessage('UNKNOWN', locale));
+    } finally {
+      setSyncingNow(false);
+    }
+  }
+
+  async function handleResolveSyncAction(
+    request: Extract<BackgroundRequest, { action: 'merge' | 'download' | 'upload' }>
+  ) {
+    if (syncingNow || !savedSettings.githubToken || syncStatus.state === 'syncing') return;
+    setSyncingNow(true);
+    try {
+      const response = await sendBackgroundMessage(request);
+      if (!response) return;
+      if (!response.success) {
+        pushToast('error', response.error || getSyncErrorMessage(response.code, locale));
+        return;
+      }
+      await refreshLocalCount();
+      if (request.action === 'merge') {
+        pushToast(
+          'success',
+          t.mergedToast(
+            Number(response.data?.count ?? 0),
+            Number(response.data?.addedFromRemote ?? 0),
+            Number(response.data?.removedByRemote ?? 0)
+          )
+        );
+      } else if (request.action === 'download') {
+        pushToast('success', t.downloadedToast(Number(response.data?.count ?? 0)));
+      } else {
+        pushToast('success', t.uploadedToast(Number(response.data?.count ?? localCount)));
+      }
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : getSyncErrorMessage('UNKNOWN', locale));
+    } finally {
+      setSyncingNow(false);
+    }
+  }
+
+  const handleClearLogs = useCallback(async () => {
+    try {
+      await clearSyncLogs();
+      setSyncLogs([]);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : getSyncErrorMessage('UNKNOWN', locale));
+    }
+  }, [locale]);
+
+  const version = browser.runtime.getManifest().version;
+  const isAuthErr =
+    syncStatus.state === 'error' &&
+    (isAuthFailureCode(syncStatus.errorCode) || syncStatus.errorCode === 'MISSING_TOKEN');
+  const isGistNotFound =
+    syncStatus.state === 'error' &&
+    (syncStatus.errorCode === 'NOT_FOUND' || syncStatus.errorCode === 'MISSING_GIST');
+  const isSyncBusy = syncingNow || syncStatus.state === 'syncing';
+  const retryCountdown = formatCountdown(syncStatus.retryScheduledAt, locale, nowTick);
+  const headerStatus = isSyncBusy
+    ? { tone: 'syncing', label: t.badgeSyncing }
+    : isAuthErr
+      ? { tone: 'danger', label: t.badgeAuthError }
+      : isGistNotFound
+        ? { tone: 'danger', label: t.badgeGistNotFound }
+        : syncStatus.state === 'error'
+          ? { tone: 'danger', label: t.badgeError }
+          : syncStatus.state === 'shrinkage'
+            ? { tone: 'danger', label: t.badgeShrinkage }
+            : syncStatus.state === 'conflict'
+              ? { tone: 'warning', label: t.badgeConflict }
+              : syncStatus.state === 'remote_ahead'
+                ? { tone: 'info', label: t.badgeRemoteAhead }
+                : savedSettings.githubToken
+                  ? { tone: 'success', label: t.badgeConnected }
+                  : { tone: 'neutral', label: t.badgeUnconfigured };
+
+  const sidebarSyncLabel = isSyncBusy
+    ? t.sidebarSyncing
+    : syncStatus.state === 'conflict'
+      ? t.sidebarResolveConflict
+      : syncStatus.state === 'remote_ahead'
+        ? t.sidebarPullRemote
+        : t.sidebarSyncNow;
 
   return (
-    <div className="options" data-theme={settings.theme}>
-      <header className="options-header">
-        <h1>{t.title}</h1>
-      </header>
-
-      <div className="options-content">
-        <section className="card section-github">
-          <div className="card-header">
-            <div className="icon-box blue"><Icons.Github /></div>
-            <h2>{t.githubConfig}</h2>
-          </div>
-
-          <div className="card-body">
-            <div className="field">
-              <label>{t.githubToken}</label>
-              <div className="input-with-toggle">
-                <input type={showGithubToken ? "text" : "password"} className="input-primary" value={settings.githubToken} onChange={e => updateField('githubToken', e.target.value)} placeholder={t.githubTokenPlaceholder} />
-                <button type="button" className="toggle-visibility" onClick={() => setShowGithubToken(!showGithubToken)} title={showGithubToken ? "隐藏" : "显示"}>
-                  {showGithubToken ? <Icons.EyeOff /> : <Icons.Eye />}
-                </button>
+    <div className="options-page">
+      <div className="options-layout">
+        <aside className="sidebar">
+          <div className="sidebar-brand">
+            <img src="/icon/48.png" alt="Re:Mark" className="sidebar-logo" />
+            <div className="sidebar-brand-copy">
+              <div className="sidebar-title-row">
+                <h1>Re:Mark</h1>
+                <span className="sidebar-version">v{version}</span>
               </div>
-              <small>
-                <a href="https://github.com/settings/tokens/new" target="_blank">{t.githubTokenHint}</a> with <code>gist</code> {t.githubTokenScope}
-              </small>
-            </div>
-
-            <div className="field">
-              <label>{t.gistId}</label>
-              <input type="text" className="input-primary" value={settings.gistId || ''} onChange={e => updateField('gistId', e.target.value)} placeholder={t.gistIdPlaceholder} />
-              <small>{t.gistIdHint}</small>
-            </div>
-          </div>
-        </section>
-
-        <section className="card section-web">
-          <div className="card-header">
-            <div className="icon-box purple"><Icons.Globe /></div>
-            <h2>{t.aiConfig}</h2>
-          </div>
-
-          <div className="card-body">
-            <p className="description-text">{t.aiConfigDesc}</p>
-
-            <div className="field">
-              <label>{t.aiApiKey}</label>
-              <div className="input-with-toggle">
-                <input type={showAiApiKey ? "text" : "password"} className="input-primary" value={settings.aiApiKey} onChange={e => updateField('aiApiKey', e.target.value)} placeholder={t.aiApiKeyPlaceholder} />
-                <button type="button" className="toggle-visibility" onClick={() => setShowAiApiKey(!showAiApiKey)} title={showAiApiKey ? "隐藏" : "显示"}>
-                  {showAiApiKey ? <Icons.EyeOff /> : <Icons.Eye />}
-                </button>
-              </div>
-              <small>{t.aiApiKeyHint}</small>
-            </div>
-
-            <div className="field">
-              <label>{t.aiApiUrl}</label>
-              <input type="text" className="input-primary" value={settings.aiApiUrl} onChange={e => updateField('aiApiUrl', e.target.value)} placeholder={t.aiApiUrlPlaceholder} />
-              <small>{t.aiApiUrlHint}</small>
-            </div>
-
-            <div className="field">
-              <label>{t.aiModel}</label>
-              <input type="text" className="input-primary" value={settings.aiModel} onChange={e => updateField('aiModel', e.target.value)} placeholder={t.aiModelPlaceholder} />
-            </div>
-
-            <div className="field">
-              <label>{t.jinaApiKey}</label>
-              <div className="input-with-toggle">
-                <input type={showJinaApiKey ? "text" : "password"} className="input-primary" value={settings.jinaApiKey} onChange={e => updateField('jinaApiKey', e.target.value)} placeholder={t.jinaApiKeyPlaceholder} />
-                <button type="button" className="toggle-visibility" onClick={() => setShowJinaApiKey(!showJinaApiKey)} title={showJinaApiKey ? "隐藏" : "显示"}>
-                  {showJinaApiKey ? <Icons.EyeOff /> : <Icons.Eye />}
-                </button>
-              </div>
-              <small>{t.jinaApiKeyHint}</small>
-            </div>
-
-            <div className="checkbox-field">
-              <label className="checkbox-label">
-                <input type="checkbox" className="checkbox-input" checked={settings.enableSmartEnrichment} onChange={e => updateField('enableSmartEnrichment', e.target.checked)} />
-                <span className="checkbox-visual"></span>
-                <div className="checkbox-text">
-                  <span className="checkbox-title">{t.enableSmartEnrichment}</span>
-                  <span className="checkbox-subtitle">{t.smartEnrichmentDesc}</span>
-                </div>
-              </label>
-            </div>
-
-            <div className="field">
-              <label>{t.enrichmentConcurrency}</label>
-              <input
-                type="number"
-                className="input-primary"
-                min="1"
-                max="50"
-                value={settings.enrichmentConcurrency}
-                onChange={e => updateField('enrichmentConcurrency', normalizeConcurrencyInput(e.target.value))}
-              />
-              <small>{t.enrichmentConcurrencyHint}</small>
-            </div>
-
-            <div className="field">
-              <label>{t.titleLanguage}</label>
-              <div className="segmented-control" role="radiogroup" aria-label={t.titleLanguage}>
-                <label>
-                  <input
-                    type="radio"
-                    name="titleLanguageMode"
-                    checked={!useCustomTitleLanguage}
-                    onChange={() => {
-                      setUseCustomTitleLanguage(false);
-                      updateField('titleLanguage', 'auto');
-                    }}
-                  />
-                  <span>{t.titleLanguageAuto}</span>
-                </label>
-                <label>
-                  <input
-                    type="radio"
-                    name="titleLanguageMode"
-                    checked={useCustomTitleLanguage}
-                    onChange={() => {
-                      setUseCustomTitleLanguage(true);
-                      if (settings.titleLanguage === 'auto') updateField('titleLanguage', '');
-                    }}
-                  />
-                  <span>{t.titleLanguageCustom}</span>
-                </label>
-              </div>
-              {useCustomTitleLanguage && (
-                <input
-                  type="text"
-                  className="input-primary input-stacked"
-                  value={settings.titleLanguage === 'auto' ? '' : settings.titleLanguage}
-                  onChange={e => updateField('titleLanguage', e.target.value)}
-                  placeholder={t.titleLanguagePlaceholder}
-                />
+              {hydrated && (
+                <span className={`sidebar-status ${headerStatus.tone}`}>
+                  <span className="status-dot" />
+                  <span>{headerStatus.label}</span>
+                </span>
               )}
-              <small>{t.titleLanguageHint}</small>
             </div>
           </div>
-        </section>
 
-        <section className="card section-sync">
-          <div className="card-header">
-            <div className="icon-box green"><Icons.Sync /></div>
-            <h2>{t.autoSync}</h2>
-          </div>
+          <nav className="sidebar-nav" aria-label="Settings sections">
+            <button
+              type="button"
+              aria-current={activeTab === 'sync' ? 'page' : undefined}
+              className={`nav-item ${activeTab === 'sync' ? 'active' : ''}`}
+              onClick={() => handleSelectTab('sync')}
+            >
+              <Icons.Github size={16} />
+              <span>{t.navSync}</span>
+            </button>
+            <button
+              type="button"
+              aria-current={activeTab === 'preferences' ? 'page' : undefined}
+              className={`nav-item ${activeTab === 'preferences' ? 'active' : ''}`}
+              onClick={() => handleSelectTab('preferences')}
+            >
+              <Icons.Palette size={16} />
+              <span>{t.navPreferences}</span>
+            </button>
+            <button
+              type="button"
+              aria-current={activeTab === 'data' ? 'page' : undefined}
+              className={`nav-item ${activeTab === 'data' ? 'active' : ''}`}
+              onClick={() => handleSelectTab('data')}
+            >
+              <Icons.Database size={16} />
+              <span>{t.navData}</span>
+            </button>
+            <button
+              type="button"
+              aria-current={activeTab === 'activity' ? 'page' : undefined}
+              className={`nav-item ${activeTab === 'activity' ? 'active' : ''}`}
+              onClick={() => handleSelectTab('activity')}
+            >
+              <Icons.Activity size={16} />
+              <span>{t.navActivity}</span>
+            </button>
+          </nav>
 
-          <div className="card-body">
-            <div className="checkbox-field">
-              <label className="checkbox-label">
-                <input type="checkbox" className="checkbox-input" checked={settings.autoSync} onChange={e => updateField('autoSync', e.target.checked)} />
-                <span className="checkbox-visual"></span>
-                <div className="checkbox-text">
-                  <span className="checkbox-title">{t.enableAutoSync}</span>
-                  <span className="checkbox-subtitle">{t.autoSyncDesc}</span>
+          {hydrated && savedSettings.githubToken && (
+            <div className="sidebar-summary">
+              <div className="sidebar-summary-counts">
+                <span>{t.sidebarLocalCount(localCount)}</span>
+                <span className="sidebar-summary-sep">·</span>
+                <span>{t.sidebarRemoteCount(remoteCount)}</span>
+              </div>
+              {syncStatus.lastSyncedAt && (
+                <div className="sidebar-summary-time">
+                  {t.sidebarLastSync(formatRelativeTime(syncStatus.lastSyncedAt, locale, nowTick))}
                 </div>
-              </label>
+              )}
+              <button
+                type="button"
+                className="btn secondary sm sidebar-sync-btn"
+                onClick={() => {
+                  if (syncStatus.state === 'conflict') {
+                    handleResolveSyncAction({ action: 'merge' });
+                  } else if (syncStatus.state === 'remote_ahead') {
+                    handleResolveSyncAction({ action: 'download' });
+                  } else {
+                    handleQuickSync();
+                  }
+                }}
+                disabled={isSyncBusy || isDirty || syncStatus.state === 'shrinkage'}
+              >
+                {isSyncBusy ? <Icons.Spinner size={13} /> : <Icons.Refresh size={13} />}
+                <span>{sidebarSyncLabel}</span>
+              </button>
             </div>
+          )}
+        </aside>
 
-            {settings.autoSync && (
-              <div className="field">
-                <label>{t.syncDelay}</label>
-                <input type="number" className="input-primary" min="1" max="60" value={settings.syncDelay} onChange={e => updateField('syncDelay', parseInt(e.target.value))} />
-                <small>{t.syncDelayHint}</small>
-              </div>
-            )}
-          </div>
-        </section>
-
-        <section className="card section-appearance">
-          <div className="card-header">
-            <div className="icon-box yellow"><Icons.Eye /></div>
-            <h2>{t.appearance}</h2>
-          </div>
-
-          <div className="card-body">
-            <div className="field">
-              <label>{t.theme}</label>
-              <div className="theme-options" role="radiogroup" aria-label={t.theme}>
-                {THEME_OPTIONS.map(option => (
-                  <label key={option.value} className="theme-option">
-                    <input
-                      type="radio"
-                      name="theme"
-                      value={option.value}
-                      checked={settings.theme === option.value}
-                      onChange={() => updateField('theme', option.value as ThemeName)}
-                    />
-                    <span className="theme-option-body">
-                      <span className="theme-option-code">{option.code}</span>
-                      <span className="theme-option-text">
-                        <span className="theme-option-name">{option.name}</span>
-                        <span className="theme-option-description">{option.description}</span>
-                      </span>
+        <main className="content-area">
+          {syncStatus.state === 'error' && (
+            <div className="diagnostic-banner danger" role="alert">
+              <span className="diagnostic-icon">
+                <Icons.Alert size={18} />
+              </span>
+              <div className="diagnostic-body">
+                <strong>
+                  {isAuthErr
+                    ? t.alertAuthTitle
+                    : isGistNotFound
+                      ? t.alertGistNotFoundTitle
+                      : t.alertErrorTitle}
+                </strong>
+                <p>
+                  {getSyncErrorMessage(syncStatus.errorCode, locale, {
+                    retryAfterMinutes: syncStatus.retryAfterMinutes,
+                    fallback: syncStatus.errorMessage
+                  })}
+                </p>
+                <div className="diagnostic-meta">
+                  {retryCountdown && <span>{t.alertRetryScheduled(retryCountdown)}</span>}
+                  {syncStatus.errorAt && (
+                    <span>
+                      {t.alertLastAt(
+                        formatRelativeTime(syncStatus.errorAt, locale, nowTick, t.unknownTime)
+                      )}
                     </span>
-                  </label>
-                ))}
+                  )}
+                  {syncStatus.errorDetail && <span className="mono">{syncStatus.errorDetail}</span>}
+                </div>
+                {savedSettings.githubToken && !isDirty && (
+                  <div className="diagnostic-actions">
+                    <button
+                      type="button"
+                      className="btn secondary sm"
+                      onClick={handleQuickSync}
+                      disabled={isSyncBusy}
+                    >
+                      {isSyncBusy ? <Icons.Spinner size={13} /> : <Icons.Refresh size={13} />}
+                      <span>{t.actionRetry}</span>
+                    </button>
+                  </div>
+                )}
               </div>
-              <small>{t.themeHint}</small>
             </div>
-          </div>
-        </section>
+          )}
 
-        <div className="options-actions-sticky">
-          <button className={`btn-save ${saved ? 'saved' : ''}`} onClick={handleSave}>
-            {saved ? <><Icons.Check /> {t.saved}</> : t.saveSettings}
-          </button>
-        </div>
-
-        <section className="card section-privacy">
-          <div className="card-header">
-            <div className="icon-box gray"><Icons.Shield /></div>
-            <h2>{t.privacyTitle}</h2>
-          </div>
-          <div className="card-body">
-            <div className="info-box">
-              <p>{t.privacyLocal}</p>
-              <p className="info-spaced">{t.privacyUsage}</p>
-              <h3>{t.permissionsTitle}</h3>
-              <ul>
-                {t.permissions.map((item, idx) => (
-                  <li key={idx}>{item}</li>
-                ))}
-              </ul>
+          {syncStatus.state === 'shrinkage' && syncStatus.shrinkage && (
+            <div className="diagnostic-banner danger" role="alert">
+              <span className="diagnostic-icon">
+                <Icons.Alert size={18} />
+              </span>
+              <div className="diagnostic-body">
+                <strong>{t.alertShrinkageTitle}</strong>
+                <p>
+                  {t.alertShrinkageBody(
+                    syncStatus.shrinkage.previousCount,
+                    syncStatus.shrinkage.localCount
+                  )}
+                </p>
+                <div className="diagnostic-actions">
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    onClick={() => {
+                      setConfirmForceUpload(null);
+                      handleResolveSyncAction({ action: 'download' });
+                    }}
+                    disabled={isSyncBusy || isDirty}
+                  >
+                    {t.actionRestoreRemote}
+                  </button>
+                  {confirmForceUpload === 'shrinkage' ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn danger sm"
+                        onClick={() => {
+                          setConfirmForceUpload(null);
+                          handleResolveSyncAction({ action: 'upload', force: true });
+                        }}
+                        disabled={isSyncBusy || isDirty}
+                      >
+                        {t.actionUploadAnyway}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        onClick={() => setConfirmForceUpload(null)}
+                        disabled={isSyncBusy}
+                      >
+                        {t.cancel}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn secondary sm"
+                      onClick={() => setConfirmForceUpload('shrinkage')}
+                      disabled={isSyncBusy || isDirty}
+                    >
+                      {t.actionUploadAnyway}
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
-          </div>
-        </section>
+          )}
+
+          {syncStatus.state === 'conflict' && syncStatus.conflict && (
+            <div className="diagnostic-banner warning" role="alert">
+              <span className="diagnostic-icon">
+                <Icons.Alert size={18} />
+              </span>
+              <div className="diagnostic-body">
+                <strong>{t.alertConflictTitle}</strong>
+                <p>
+                  {t.alertConflictBody(
+                    syncStatus.conflict.localCount,
+                    syncStatus.conflict.remoteCount,
+                    formatRelativeTime(syncStatus.conflict.remoteUpdatedAt, locale, nowTick, t.unknownTime)
+                  )}
+                </p>
+                <div className="diagnostic-actions">
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    onClick={() => {
+                      setConfirmForceUpload(null);
+                      handleResolveSyncAction({ action: 'merge' });
+                    }}
+                    disabled={isSyncBusy || isDirty}
+                  >
+                    {t.actionMerge}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn secondary sm"
+                    onClick={() => {
+                      setConfirmForceUpload(null);
+                      handleResolveSyncAction({ action: 'download' });
+                    }}
+                    disabled={isSyncBusy || isDirty}
+                  >
+                    {t.actionUseRemote}
+                  </button>
+                  {confirmForceUpload === 'conflict' ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn danger sm"
+                        onClick={() => {
+                          setConfirmForceUpload(null);
+                          handleResolveSyncAction({ action: 'upload', force: true });
+                        }}
+                        disabled={isSyncBusy || isDirty}
+                      >
+                        {t.actionUseLocal}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        onClick={() => setConfirmForceUpload(null)}
+                        disabled={isSyncBusy}
+                      >
+                        {t.cancel}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn secondary sm"
+                      onClick={() => setConfirmForceUpload('conflict')}
+                      disabled={isSyncBusy || isDirty}
+                    >
+                      {t.actionUseLocal}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {syncStatus.state === 'remote_ahead' && syncStatus.conflict && (
+            <div className="diagnostic-banner info" role="status">
+              <span className="diagnostic-icon">
+                <Icons.Download size={18} />
+              </span>
+              <div className="diagnostic-body">
+                <strong>{t.alertRemoteAheadTitle}</strong>
+                <p>
+                  {t.alertRemoteAheadBody(
+                    syncStatus.conflict.remoteCount,
+                    formatRelativeTime(syncStatus.conflict.remoteUpdatedAt, locale, nowTick, t.unknownTime)
+                  )}
+                </p>
+                <div className="diagnostic-actions">
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    onClick={() => handleResolveSyncAction({ action: 'download' })}
+                    disabled={isSyncBusy || isDirty}
+                  >
+                    {t.actionPullLatest}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <Activity mode={activeTab === 'sync' ? 'visible' : 'hidden'}>
+            <div className="sections-stack">
+              <section className="card">
+                <div className="card-header">
+                  <span className="card-icon">
+                    <Icons.Github size={17} />
+                  </span>
+                  <div className="card-header-copy">
+                    <h2>{t.githubSection}</h2>
+                    <p>{t.githubSectionDesc}</p>
+                  </div>
+                </div>
+
+                <div className="card-body">
+                  <div className="field">
+                    <label htmlFor="githubToken">{t.githubToken}</label>
+                    <div className="input-with-action">
+                      <input
+                        id="githubToken"
+                        type={showToken ? 'text' : 'password'}
+                        className="input-control mono"
+                        value={draft.githubToken}
+                        onChange={event => {
+                          testRequestIdRef.current += 1;
+                          discoverRequestIdRef.current += 1;
+                          setTesting(false);
+                          setDiscovering(false);
+                          setDraft(prev => ({ ...prev, githubToken: event.target.value }));
+                          setTestResult(null);
+                          setDiscoveredGists(null);
+                        }}
+                        placeholder={t.githubTokenPlaceholder}
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                      <button
+                        type="button"
+                        className="input-inline-btn"
+                        onClick={() => setShowToken(prev => !prev)}
+                        title={showToken ? t.hideToken : t.showToken}
+                        aria-label={showToken ? t.hideToken : t.showToken}
+                      >
+                        {showToken ? <Icons.EyeOff size={16} /> : <Icons.Eye size={16} />}
+                      </button>
+                    </div>
+                    <p className="field-hint">
+                      <a href={GITHUB_TOKEN_CREATE_URL} target="_blank" rel="noreferrer">
+                        {t.createTokenLink}
+                      </a>{' '}
+                      {t.createTokenSuffix}
+                    </p>
+                  </div>
+
+                  <div className="field">
+                    <div className="field-label-row">
+                      <label htmlFor="gistId">{t.gistId}</label>
+                      <button
+                        type="button"
+                        className="text-action-btn"
+                        onClick={handleDiscoverGists}
+                        disabled={discovering || !draft.githubToken.trim()}
+                      >
+                        {discovering ? <Icons.Spinner size={12} /> : <Icons.Search size={12} />}
+                        <span>{discovering ? t.discoveringGists : t.discoverGists}</span>
+                      </button>
+                    </div>
+
+                    <div className="input-with-actions">
+                      <input
+                        id="gistId"
+                        type="text"
+                        className="input-control mono"
+                        value={draft.gistId}
+                        onChange={event => {
+                          testRequestIdRef.current += 1;
+                          setTesting(false);
+                          setDraft(prev => ({ ...prev, gistId: event.target.value }));
+                          setTestResult(null);
+                        }}
+                        placeholder={t.gistIdPlaceholder}
+                        autoComplete="off"
+                        spellCheck={false}
+                      />
+                      {draft.gistId.trim() && (
+                        <div className="input-action-group">
+                          <button
+                            type="button"
+                            className="input-inline-btn"
+                            onClick={handleCopyGistId}
+                            title={t.copyGistId}
+                            aria-label={t.copyGistId}
+                          >
+                            <Icons.Copy size={14} />
+                          </button>
+                          <a
+                            href={getGistHtmlUrl(draft.gistId)}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="input-inline-btn"
+                            title={t.openGistExternal}
+                            aria-label={t.openGistExternal}
+                          >
+                            <Icons.External size={14} />
+                          </a>
+                        </div>
+                      )}
+                    </div>
+                    <p className="field-hint">{t.gistIdHint}</p>
+
+                    {discoveredGists && (
+                      <div className="discovered-panel">
+                        <div className="discovered-header">
+                          <span>
+                            {discoveredGists.length > 0
+                              ? t.discoveredTitle(discoveredGists.length)
+                              : t.discoveredEmpty}
+                          </span>
+                          <button
+                            type="button"
+                            className="icon-close-btn"
+                            onClick={() => setDiscoveredGists(null)}
+                            aria-label={t.cancel}
+                          >
+                            <Icons.Close size={13} />
+                          </button>
+                        </div>
+
+                        {discoveredGists.length > 0 && (
+                          <div className="discovered-list">
+                            {discoveredGists.map(gist => {
+                              const isSelected = draft.gistId.trim() === gist.id;
+                              return (
+                                <div key={gist.id} className={`discovered-row ${isSelected ? 'selected' : ''}`}>
+                                  <div className="discovered-info">
+                                    <div className="discovered-title-line">
+                                      <span className="discovered-desc">{gist.description}</span>
+                                      <span className="discovered-vis">
+                                        {gist.isPublic ? t.discoveredPublic : t.discoveredPrivate}
+                                      </span>
+                                    </div>
+                                    <div className="discovered-meta mono">
+                                      <span>{gist.id}</span>
+                                      <span>·</span>
+                                      <span>
+                                        {formatRelativeTime(gist.updatedAt, locale, nowTick, t.unknownTime)}
+                                      </span>
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className={`btn sm ${isSelected ? 'subtle' : 'secondary'}`}
+                                    onClick={() => {
+                                      testRequestIdRef.current += 1;
+                                      setTesting(false);
+                                      setDraft(prev => ({ ...prev, gistId: gist.id }));
+                                      setTestResult(null);
+                                    }}
+                                  >
+                                    {isSelected ? t.selectedGistTag : t.useThisGist}
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="action-bar">
+                    <button
+                      type="button"
+                      className="btn secondary"
+                      onClick={handleTestConnection}
+                      disabled={testing || !draft.githubToken.trim()}
+                    >
+                      {testing ? <Icons.Spinner size={14} /> : <Icons.Check size={14} />}
+                      <span>{testing ? t.testingConnection : t.testConnection}</span>
+                    </button>
+
+                    {testResult?.ok && (
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={() => handleSave(true)}
+                        disabled={saving || isSyncBusy}
+                      >
+                        {saving ? <Icons.Spinner size={14} /> : <Icons.Refresh size={14} />}
+                        <span>{t.saveAndSyncNow}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {testResult && (
+                    <div className={`test-result ${testResult.ok ? 'success' : 'danger'}`} role="status">
+                      {testResult.ok ? (
+                        <>
+                          <p className="test-result-main">
+                            {testResult.gistAccessible
+                              ? t.testOkWithGist(
+                                  testResult.username || 'github',
+                                  testResult.gistBookmarkCount ?? 0,
+                                  testResult.latencyMs
+                                )
+                              : t.testOkNoGist(testResult.username || 'github', testResult.latencyMs)}
+                          </p>
+                          {testResult.hasGistScope === null && (
+                            <p className="test-result-sub">{t.testFineGrainedHint}</p>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <p className="test-result-main">
+                            {getSyncErrorMessage(testResult.errorCode, locale, {
+                              retryAfterMinutes: testResult.retryAfterMinutes,
+                              fallback: testResult.errorDetail
+                            })}
+                          </p>
+                          {testResult.errorDetail && (
+                            <p className="test-result-sub mono">{testResult.errorDetail}</p>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <span className="card-icon">
+                    <Icons.Refresh size={17} />
+                  </span>
+                  <div className="card-header-copy">
+                    <h2>{t.syncPolicySection}</h2>
+                    <p>{t.syncPolicySectionDesc}</p>
+                  </div>
+                </div>
+
+                <div className="card-body">
+                  <div className="toggle-row">
+                    <div className="toggle-copy">
+                      <span className="toggle-title">{t.enableAutoSync}</span>
+                      <span className="toggle-desc">{t.enableAutoSyncDesc}</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-label={t.enableAutoSync}
+                      aria-checked={draft.autoSync}
+                      className={`switch ${draft.autoSync ? 'checked' : ''}`}
+                      onClick={() => setDraft(prev => ({ ...prev, autoSync: !prev.autoSync }))}
+                    >
+                      <span className="switch-thumb" />
+                    </button>
+                  </div>
+
+                  {draft.autoSync && (
+                    <div className="sub-panel">
+                      <label className="sub-label">{t.syncDelay}</label>
+                      <div className="preset-row">
+                        {DELAY_PRESETS.map(minutes => {
+                          const active = normalizeSyncDelay(syncDelayText) === minutes;
+                          return (
+                            <button
+                              key={minutes}
+                              type="button"
+                              className={`preset-chip ${active ? 'active' : ''}`}
+                              onClick={() => {
+                                setSyncDelayText(String(minutes));
+                                setDraft(prev => ({ ...prev, syncDelay: minutes }));
+                              }}
+                            >
+                              {t.intervalMinutes(minutes)}
+                            </button>
+                          );
+                        })}
+                        <div className="custom-delay-wrap">
+                          <input
+                            type="number"
+                            min={MIN_SYNC_DELAY_MINUTES}
+                            max={MAX_SYNC_DELAY_MINUTES}
+                            aria-label={t.syncDelayCustom}
+                            className="input-control compact mono"
+                            value={syncDelayText}
+                            onChange={event => {
+                              const nextText = event.target.value;
+                              setSyncDelayText(nextText);
+                              if (nextText.trim() !== '') {
+                                setDraft(prev => ({ ...prev, syncDelay: normalizeSyncDelay(nextText) }));
+                              }
+                            }}
+                            onBlur={() => {
+                              const normalized = normalizeSyncDelay(syncDelayText);
+                              setSyncDelayText(String(normalized));
+                              setDraft(prev => ({ ...prev, syncDelay: normalized }));
+                            }}
+                          />
+                          <span className="custom-delay-unit">{t.syncDelayUnit}</span>
+                        </div>
+                      </div>
+                      <p className="field-hint">{t.syncDelayHint}</p>
+                    </div>
+                  )}
+
+                  <div className="divider" />
+
+                  <div className="toggle-row">
+                    <div className="toggle-copy">
+                      <span className="toggle-title">{t.enableAutoPull}</span>
+                      <span className="toggle-desc">{t.enableAutoPullDesc}</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-label={t.enableAutoPull}
+                      aria-checked={draft.autoPull}
+                      className={`switch ${draft.autoPull ? 'checked' : ''}`}
+                      onClick={() => setDraft(prev => ({ ...prev, autoPull: !prev.autoPull }))}
+                    >
+                      <span className="switch-thumb" />
+                    </button>
+                  </div>
+
+                  <div className="sub-panel">
+                    <label className="sub-label">{t.remoteCheckInterval}</label>
+                    <div className="preset-row">
+                      {REMOTE_CHECK_PRESETS.map(minutes => {
+                        const active = draft.remoteCheckInterval === minutes;
+                        return (
+                          <button
+                            key={minutes}
+                            type="button"
+                            className={`preset-chip ${active ? 'active' : ''}`}
+                            onClick={() => setDraft(prev => ({ ...prev, remoteCheckInterval: minutes }))}
+                          >
+                            {minutes === 0 ? t.intervalOff : t.intervalMinutes(minutes)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="field-hint">{t.remoteCheckHint}</p>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </Activity>
+
+          <Activity mode={activeTab === 'preferences' ? 'visible' : 'hidden'}>
+            <div className="sections-stack">
+              <section className="card">
+                <div className="card-header">
+                  <span className="card-icon">
+                    <Icons.Palette size={17} />
+                  </span>
+                  <div className="card-header-copy">
+                    <h2>{t.appearanceSection}</h2>
+                    <p>{t.appearanceSectionDesc}</p>
+                  </div>
+                </div>
+
+                <div className="card-body">
+                  <div className="field">
+                    <label>{t.themeLabel}</label>
+                    <div className="segmented-3" role="radiogroup" aria-label={t.themeLabel}>
+                      {THEME_OPTIONS.map(option => {
+                        const selected = draft.theme === option.value;
+                        const label =
+                          option.value === 'system'
+                            ? t.themeSystem
+                            : option.value === 'light'
+                              ? t.themeLight
+                              : t.themeDark;
+                        const icon =
+                          option.value === 'system' ? (
+                            <Icons.Monitor size={15} />
+                          ) : option.value === 'light' ? (
+                            <Icons.Sun size={15} />
+                          ) : (
+                            <Icons.Moon size={15} />
+                          );
+                        return (
+                          <button
+                            key={option.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            className={`seg-btn ${selected ? 'active' : ''}`}
+                            onClick={() => handleThemeChange(option.value)}
+                          >
+                            {icon}
+                            <span>{label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <label>{t.languageLabel}</label>
+                    <div className="segmented-3" role="radiogroup" aria-label={t.languageLabel}>
+                      {LANGUAGE_OPTIONS.map(option => {
+                        const selected = draft.language === option;
+                        const label =
+                          option === 'auto'
+                            ? t.languageAuto
+                            : option === 'en'
+                              ? t.languageEn
+                              : t.languageZh;
+                        return (
+                          <button
+                            key={option}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            className={`seg-btn ${selected ? 'active' : ''}`}
+                            onClick={() => handleLanguageChange(option)}
+                          >
+                            <span>{label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <section className="card">
+                <div className="card-header">
+                  <span className="card-icon">
+                    <Icons.Sparkle size={17} />
+                  </span>
+                  <div className="card-header-copy">
+                    <h2>{t.shortcutsSection}</h2>
+                    <p>{t.shortcutsSectionDesc}</p>
+                  </div>
+                </div>
+
+                <div className="card-body data-stack">
+                  <div className="shortcut-row">
+                    <div className="data-copy">
+                      <span className="data-title">{t.shortcutPopupLabel}</span>
+                      <span className="data-desc">{t.shortcutPopupDesc}</span>
+                    </div>
+                    <div className="shortcut-right">
+                      <kbd className="kbd-badge">
+                        {popupShortcut === null
+                          ? 'Alt + Shift + B'
+                          : popupShortcut || t.shortcutNotSet}
+                      </kbd>
+                      {canOpenChromiumShortcuts && (
+                        <button
+                          type="button"
+                          className="btn ghost sm"
+                          onClick={() => {
+                            browser.tabs.create({ url: CHROME_SHORTCUTS_URL }).catch(() => {});
+                          }}
+                        >
+                          {t.customizeShortcutBtn}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="divider" />
+
+                  <div className="shortcut-row">
+                    <div className="data-copy">
+                      <span className="data-title">{t.shortcutOmniboxLabel}</span>
+                      <span className="data-desc">{t.shortcutOmniboxDesc}</span>
+                    </div>
+                    <kbd className="kbd-badge">rm + Space</kbd>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </Activity>
+
+          <Activity mode={activeTab === 'data' ? 'visible' : 'hidden'}>
+            <div className="sections-stack">
+              {undoMeta && (
+                <section className="card highlight-card">
+                  <div className="card-body">
+                    <div className="data-row">
+                      <div className="data-copy">
+                        <span className="data-title">{t.undoTitle}</span>
+                        <span className="data-desc">
+                          {t.undoDesc(
+                            undoMeta.bookmarkCount,
+                            formatRelativeTime(undoMeta.createdAt, locale, nowTick, t.unknownTime)
+                          )}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={handleUndo}
+                        disabled={undoing || isSyncBusy}
+                      >
+                        {undoing ? <Icons.Spinner size={14} /> : <Icons.Undo size={14} />}
+                        <span>{t.undoBtn}</span>
+                      </button>
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              <section className="card">
+                <div className="card-header">
+                  <span className="card-icon">
+                    <Icons.Database size={17} />
+                  </span>
+                  <div className="card-header-copy">
+                    <h2>{t.dataSection}</h2>
+                    <p>{t.dataSectionDesc}</p>
+                  </div>
+                </div>
+
+                <div className="card-body data-stack">
+                  <div className="data-row">
+                    <div className="data-copy">
+                      <span className="data-title">{t.exportTitle}</span>
+                      <span className="data-desc">{t.exportDesc}</span>
+                    </div>
+                    <div className="btn-pair">
+                      <button type="button" className="btn secondary" onClick={() => handleExport('json')}>
+                        <Icons.Download size={14} />
+                        <span>{t.exportJsonBtn}</span>
+                      </button>
+                      <button type="button" className="btn secondary" onClick={() => handleExport('html')}>
+                        <Icons.External size={14} />
+                        <span>{t.exportHtmlBtn}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="divider" />
+
+                  <div className="data-row">
+                    <div className="data-copy">
+                      <span className="data-title">{t.restoreTitle}</span>
+                      <span className="data-desc">{t.restoreDesc}</span>
+                    </div>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="application/json,.json,text/html,.html,.htm"
+                      className="hidden-input"
+                      onChange={handleBackupFileSelected}
+                    />
+                    <button
+                      type="button"
+                      className="btn secondary"
+                      onClick={() => fileInputRef.current?.click()}
+                      disabled={restoring || isSyncBusy}
+                    >
+                      <Icons.Upload size={14} />
+                      <span>{t.restoreBtn}</span>
+                    </button>
+                  </div>
+
+                  {pendingRestore && (
+                    <div className="inline-confirm warning">
+                      <div className="inline-confirm-copy">
+                        <strong>
+                          {t.restoreConfirmTitle(pendingRestore.filename, pendingRestore.bookmarkCount)}
+                        </strong>
+                        <p>{t.restoreConfirmBody}</p>
+                      </div>
+                      <div className="inline-confirm-actions">
+                        <button
+                          type="button"
+                          className="btn primary"
+                          onClick={handleConfirmRestore}
+                          disabled={restoring || isSyncBusy}
+                        >
+                          {restoring ? <Icons.Spinner size={14} /> : null}
+                          <span>{t.confirmRestore}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn ghost"
+                          onClick={() => setPendingRestore(null)}
+                          disabled={restoring || isSyncBusy}
+                        >
+                          {t.cancel}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="divider" />
+
+                  <div className="danger-box">
+                    <div className="data-row">
+                      <div className="data-copy">
+                        <span className="data-title danger-text">{t.dangerTitle}</span>
+                        <span className="data-desc">{t.dangerDesc}</span>
+                      </div>
+                      {!showClearConfirm && (
+                        <button
+                          type="button"
+                          className="btn danger-outline"
+                          onClick={() => setShowClearConfirm(true)}
+                          disabled={localCount === 0 || clearing || isSyncBusy}
+                        >
+                          <Icons.Trash size={14} />
+                          <span>{t.clearBtn}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {showClearConfirm && (
+                      <div className="inline-confirm danger">
+                        <div className="inline-confirm-copy">
+                          <strong>{t.clearConfirmTitle(localCount)}</strong>
+                          <p>{t.clearConfirmBody}</p>
+                        </div>
+                        <div className="inline-confirm-actions">
+                          <button
+                            type="button"
+                            className="btn danger"
+                            onClick={handleConfirmClear}
+                            disabled={clearing || isSyncBusy}
+                          >
+                            {clearing ? <Icons.Spinner size={14} /> : <Icons.Trash size={14} />}
+                            <span>{t.confirmClear}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn ghost"
+                            onClick={() => setShowClearConfirm(false)}
+                            disabled={clearing || isSyncBusy}
+                          >
+                            {t.cancel}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </section>
+            </div>
+          </Activity>
+
+          <Activity mode={activeTab === 'activity' ? 'visible' : 'hidden'}>
+            <div className="sections-stack">
+              <SyncActivitySection
+                logs={syncLogs}
+                locale={locale}
+                nowTick={nowTick}
+                t={t}
+                onClearLogs={handleClearLogs}
+              />
+
+              <section className="card">
+                <div className="card-header">
+                  <span className="card-icon">
+                    <Icons.Shield size={17} />
+                  </span>
+                  <div className="card-header-copy">
+                    <h2>{t.privacySection}</h2>
+                  </div>
+                </div>
+                <div className="card-body">
+                  <ul className="privacy-list">
+                    {t.privacyItems.map((item, idx) => (
+                      <li key={idx}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              </section>
+            </div>
+          </Activity>
+        </main>
       </div>
+
+      {toast && (
+        <div className="options-toast-host" aria-live="polite">
+          <div className={`options-toast ${toast.tone}`} role="status">
+            {toast.message}
+          </div>
+        </div>
+      )}
+
+      {isDirty && (
+        <div className="save-dock" role="region" aria-label={t.unsavedChanges} aria-live="polite">
+          <div className="save-dock-inner">
+            <span className="save-dock-label">{t.unsavedChanges}</span>
+            <div className="save-dock-actions">
+              <button type="button" className="btn ghost" onClick={handleDiscard} disabled={saving}>
+                {t.discard}
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => handleSave(false)}
+                disabled={saving}
+              >
+                {saving ? <Icons.Spinner size={14} /> : <Icons.Check size={14} />}
+                <span>{saving ? t.saving : t.save}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
-}
-
-function normalizeConcurrencyInput(value: string): number {
-  const parsed = Number.parseInt(value, 10);
-  if (Number.isNaN(parsed)) return 10;
-  return Math.min(Math.max(parsed, 1), 50);
 }

@@ -1,32 +1,30 @@
 {
   "name": "remark-extension",
-  "version": "2.5",
+  "version": "3.0.0",
   "type": "module",
   "private": true,
   "scripts": {
     "dev": "wxt",
     "dev:firefox": "wxt -b firefox",
     "build": "wxt build",
-    "build:firefox": "wxt build -b firefox"
+    "build:firefox": "wxt build -b firefox",
+    "build:debug": "wxt build --mode development",
+    "build:debug:firefox": "wxt build -b firefox --mode development"
   },
   "devDependencies": {
-    "@types/bun": "1.4.2",
-    "@types/chrome": "0.3.0",
-    "@types/react": "19.3.0",
+    "@types/bun": "1.5.0",
+    "@types/chrome": "0.3.10",
+    "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
     "@wxt-dev/module-react": "1.2.2",
-    "typescript": "7.0.2",
-    "wxt": "0.21.4"
+    "typescript": "7.1.2",
+    "wxt": "0.21.5"
   },
   "dependencies": {
-    "react": "19.3.0",
-    "react-dom": "19.3.0"
-  },
-  "overrides": {
-    "@babel/core": ">=7.29.7 <8",
-    "defu": ">=6.1.7 <7"
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "engines": {
-    "node": ">=22.12.0 <23"
+    "node": ">=22.12.0"
   }
 }
