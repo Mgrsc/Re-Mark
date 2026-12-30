@@ -90,5 +90,3 @@ bunx tsc --noEmit
 bun run build          # Chrome / Edge -> extension/.output/chrome-mv3
 bun run build:firefox  # Firefox       -> extension/.output/firefox-mv2
 ```
-
-架构说明、模块职责、错误码体系与开发参考见 [AGENT-README.md](./AGENT-README.md)。

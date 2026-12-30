@@ -90,5 +90,3 @@ bunx tsc --noEmit
 bun run build          # Chrome / Edge -> extension/.output/chrome-mv3
 bun run build:firefox  # Firefox       -> extension/.output/firefox-mv2
 ```
-
-For architecture details, module contracts, error taxonomy, and contributor references, see [AGENT-README.md](./AGENT-README.md).
