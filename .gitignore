@@ -1,15 +1,10 @@
 node_modules
 .output
 dist
-.vercel
 .env
 .env.*
 !.env.example
 .wxt
 bun.lockb
-.astro
-
-# test files
-web/src/pages/api/test-github.ts
 .firecrawl
 .dev
